@@ -1,0 +1,3539 @@
+name: Build RequiemCore
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write project sources
+        run: |
+          set -e
+          mkdir -p "."
+          cat << 'EOF' > ".gitignore"
+          .gradle/
+          build/
+          run/
+          .idea/
+          *.iml
+          out/
+          EOF
+          mkdir -p "."
+          cat << 'EOF' > "build.gradle"
+          plugins {
+              id 'net.fabricmc.fabric-loom' version "${loom_version}"
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              maven {
+                  name = 'TerraformersMC'
+                  url = 'https://maven.terraformersmc.com/releases/'
+              }
+          }
+
+          dependencies {
+              // Mojang names, no `mappings` line (26.x is unobfuscated)
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+              // ModMenu is optional at runtime; compile-only, no transitive deps
+              compileOnly("com.terraformersmc:modmenu:${project.modmenu_version}") {
+                  transitive = false
+              }
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 25
+              it.options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+          EOF
+          mkdir -p "."
+          cat << 'EOF' > "gradle.properties"
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 26.2 is fully deobfuscated: no mappings, no refmap, no remap.
+          minecraft_version=26.2
+          loader_version=0.20.1
+          loom_version=1.17.+
+          fabric_api_version=0.161.0+26.2
+          modmenu_version=20.0.3
+
+          # ModMenu may be built with a newer Loom; do not fail on that.
+          loom.ignoreDependencyLoomVersionValidation=true
+
+          mod_version=1.0.0
+          maven_group=dev.requiem
+          archives_base_name=requiemcore
+          EOF
+          mkdir -p "."
+          cat << 'EOF' > "README.md"
+          # RequiemCore (Minecraft 26.2 / Fabric Loader 0.20.1 / Java 25)
+
+          One client-only JAR combining Surface Depth, RequiemOptix and RequiemBoost.
+
+          * Minecraft 26.2 is unobfuscated: Mojang names, no `mappings`, no refmap, no remap.
+          * Settings: ModMenu -> RequiemCore (native `Screen`, no Cloth Config).
+          * Commands: `/requiem status | stats | on | lowtemp | panic | restore | import`.
+          * Safety: every mixin is optional (`required: false`), every hook is wrapped and self-disables with a reason.
+          * `config/requiemcore/safemode` exists while the game runs; if it is still there on the next start, EXP and MID features start disabled.
+
+          Build: `gradle build --no-daemon` (JDK 25, Gradle 9.5.1) -> `build/libs/requiemcore-1.0.0.jar`.
+          EOF
+          mkdir -p "."
+          cat << 'EOF' > "settings.gradle"
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'requiemcore'
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Cfg.java"
+          package dev.requiem.core;
+
+          import java.io.Reader;
+          import java.io.Writer;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashSet;
+          import java.util.Properties;
+          import java.util.Set;
+
+          import net.fabricmc.loader.api.FabricLoader;
+
+          /** Configuration, profiles, PANIC and the crash-detecting safemode file. */
+          public final class Cfg {
+              private Cfg() {}
+
+              public static volatile boolean master = true;
+              public static volatile boolean panicked = false;
+              public static volatile boolean safeMode = false;
+              public static volatile boolean lowTempForced = false;
+              public static volatile boolean dirty = false;
+              public static volatile String profile = "balance";
+
+              private static final Properties props = new Properties();
+              private static final Set<String> panicSnapshot = new HashSet<>();
+              private static Path dir, file, safeFile;
+
+              public static Path dir() {
+                  return dir;
+              }
+
+              public static void init() {
+                  try {
+                      Path cfgDir = FabricLoader.getInstance().getConfigDir();
+                      dir = cfgDir.resolve("requiemcore");
+                      Files.createDirectories(dir);
+                      file = cfgDir.resolve("requiemcore.properties");
+                      safeFile = dir.resolve("safemode");
+                      safeMode = Files.exists(safeFile);
+                      Files.writeString(safeFile, "Removed on clean shutdown. If this file exists at startup the previous run crashed.\n");
+                      if (Files.exists(file)) {
+                          try (Reader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                              props.load(r);
+                          }
+                      }
+                  } catch (Throwable t) {
+                      RequiemCore.LOG.warn("[RequiemCore] config init failed: {}", t.toString());
+                  }
+                  master = Boolean.parseBoolean(props.getProperty("master", "true"));
+                  profile = props.getProperty("profile", "balance");
+                  for (Feature f : Features.ALL) loadFeature(f, false);
+                  if (safeMode) {
+                      for (Feature f : Features.ALL) if (f.risky()) f.on = false;
+                      RequiemCore.LOG.warn("[RequiemCore] previous run did not shut down cleanly: EXP and MID features start disabled (use Restore in the settings).");
+                  }
+              }
+
+              private static void loadFeature(Feature f, boolean onlyOn) {
+                  if (f.na) {
+                      f.on = false;
+                      return;
+                  }
+                  f.on = Boolean.parseBoolean(props.getProperty(f.id + ".on", String.valueOf(f.defOn == 1)));
+                  if (onlyOn) return;
+                  int v;
+                  try {
+                      v = Integer.parseInt(props.getProperty(f.id + ".val", String.valueOf(f.defVal)));
+                  } catch (NumberFormatException e) {
+                      v = f.defVal;
+                  }
+                  if (f.choices != null) {
+                      boolean ok = false;
+                      for (int c : f.choices) if (c == v) ok = true;
+                      if (!ok) v = f.defVal;
+                  } else if (f.max > f.min) {
+                      v = Math.max(f.min, Math.min(f.max, v));
+                  }
+                  f.val = v;
+              }
+
+              public static void save() {
+                  if (file == null || safeMode) return;
+                  try {
+                      Properties p = new Properties();
+                      p.setProperty("master", String.valueOf(master));
+                      p.setProperty("profile", profile);
+                      for (Feature f : Features.ALL) {
+                          p.setProperty(f.id + ".on", String.valueOf(panicked && panicSnapshot.contains(f.id) ? true : f.on));
+                          p.setProperty(f.id + ".val", String.valueOf(f.val));
+                      }
+                      try (Writer w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+                          p.store(w, "RequiemCore settings");
+                      }
+                      dirty = false;
+                  } catch (Throwable t) {
+                      RequiemCore.LOG.warn("[RequiemCore] cannot save config: {}", t.toString());
+                  }
+              }
+
+              public static void flush() {
+                  if (dirty && Features.ticks % 100 == 0) save();
+              }
+
+              public static void shutdown() {
+                  save();
+                  try {
+                      if (safeFile != null) Files.deleteIfExists(safeFile);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              /** PANIC: switches every EXP and MID feature off and remembers which ones were on. */
+              public static void panic() {
+                  panicSnapshot.clear();
+                  for (Feature f : Features.ALL) {
+                      if (f.risky() && f.on) {
+                          panicSnapshot.add(f.id);
+                          f.on = false;
+                          Features.applyOne(f);
+                      }
+                  }
+                  panicked = true;
+                  dirty = true;
+              }
+
+              /** Restore: undoes PANIC, leaves safemode and clears every self-disable. */
+              public static void restore() {
+                  if (panicked) {
+                      for (String id : panicSnapshot) {
+                          Feature f = Features.get(id);
+                          f.on = true;
+                          Features.applyOne(f);
+                      }
+                      panicSnapshot.clear();
+                      panicked = false;
+                  }
+                  if (safeMode) {
+                      safeMode = false;
+                      for (Feature f : Features.ALL) {
+                          if (f.risky()) {
+                              loadFeature(f, true);
+                              Features.applyOne(f);
+                          }
+                      }
+                  }
+                  for (Feature f : Features.ALL) {
+                      f.err = null;
+                      f.strikes = 0;
+                  }
+                  dirty = true;
+              }
+
+              private static double scale(String unit, String p) {
+                  switch (unit) {
+                      case "blocks": return p.equals("quality") ? 1.5 : p.equals("max") ? 0.6 : 1.0;
+                      case "fps": return p.equals("quality") ? 1.5 : p.equals("max") ? 0.75 : 1.0;
+                      case "ticks": return p.equals("max") ? 2.0 : 1.0;
+                      default: return 1.0;
+                  }
+              }
+
+              /** Applies a profile to every feature except Emergency and OptiX (those are user-owned). */
+              public static void applyProfile(String p) {
+                  if (p.equals("custom")) {
+                      profile = "custom";
+                      return;
+                  }
+                  for (Feature f : Features.ALL) {
+                      if (f.na || f.cat.equals("optix") || f.cat.equals("emergency")) continue;
+                      boolean on;
+                      if (p.equals("quality")) on = f.defOn == 1 && !f.risky();
+                      else if (p.equals("max")) on = true;
+                      else on = f.defOn == 1;
+                      int v = f.defVal;
+                      if (f.choices == null && f.max > f.min && f.step > 0) {
+                          double s = Math.round(f.defVal * scale(f.unit, p));
+                          int steps = (int) Math.round((s - f.min) / f.step);
+                          v = Math.max(f.min, Math.min(f.max, f.min + steps * f.step));
+                      }
+                      f.on = on;
+                      f.val = v;
+                      f.err = null;
+                      f.strikes = 0;
+                      Features.applyOne(f);
+                  }
+                  profile = p;
+                  dirty = true;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Feature.java"
+          package dev.requiem.core;
+
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          /** One toggleable optimisation. State lives in plain fields so hooks stay cheap. */
+          public final class Feature {
+              private static final Logger LOG = LoggerFactory.getLogger("RequiemCore");
+
+              public final String id, cat, risk, unit, status;
+              public final int defOn, defVal, min, max, step;
+              public final int[] choices;
+
+              public volatile boolean on;
+              public volatile int val;
+              /** Unavailable in this Minecraft version (reason is in the lang file: requiem.feature.ID.na). */
+              public volatile boolean na;
+              /** Runtime self-disable reason (null = healthy). */
+              public volatile String err;
+
+              // frame budget bookkeeping
+              public long accNanos;
+              public int strikes;
+              public volatile double lastMs;
+
+              Feature(String[] r) {
+                  id = r[0];
+                  cat = r[1];
+                  risk = r[2];
+                  defOn = Integer.parseInt(r[3]);
+                  defVal = Integer.parseInt(r[4]);
+                  min = Integer.parseInt(r[5]);
+                  max = Integer.parseInt(r[6]);
+                  step = Integer.parseInt(r[7]);
+                  unit = r[8];
+                  status = r[9];
+                  if (r[10].isEmpty()) {
+                      choices = null;
+                  } else {
+                      String[] p = r[10].split(",");
+                      choices = new int[p.length];
+                      for (int i = 0; i < p.length; i++) choices[i] = Integer.parseInt(p[i].trim());
+                  }
+                  na = status.equals("na");
+                  on = defOn == 1 && !na;
+                  val = defVal;
+              }
+
+              /** True when the feature may run right now. */
+              public boolean active() {
+                  return Cfg.master && on && !na && err == null;
+              }
+
+              public boolean hasValue() {
+                  return choices != null || max > min;
+              }
+
+              public boolean risky() {
+                  return !risk.equals("SAFE");
+              }
+
+              public void disable(String reason) {
+                  if (err == null) LOG.warn("[RequiemCore] feature '{}' self-disabled: {}", id, reason);
+                  err = reason;
+              }
+
+              public void fail(Throwable t) {
+                  disable(t.getClass().getSimpleName() + ": " + t.getMessage());
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Features.java"
+          package dev.requiem.core;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Registry built from the generated FeatureTable. */
+          public final class Features {
+              private Features() {}
+
+              public static final List<Feature> ALL = new ArrayList<>();
+              private static final Map<String, Feature> BY_ID = new HashMap<>();
+
+              static {
+                  for (String[] r : FeatureTable.ROWS) {
+                      Feature f = new Feature(r);
+                      ALL.add(f);
+                      BY_ID.put(f.id, f);
+                  }
+              }
+
+              public static Feature get(String id) {
+                  Feature f = BY_ID.get(id);
+                  if (f == null) throw new IllegalStateException("Unknown feature " + id);
+                  return f;
+              }
+
+              /** Client tick counter (main thread). */
+              public static volatile long ticks;
+
+              public static final Feature BUDGET = get("frame_budget");
+              public static final Feature REFRESH = get("refresh_rate_cap");
+              public static final Feature SCREEN = get("screen_fps_cap");
+              public static final Feature PAUSE = get("pause_fps_cap");
+              public static final Feature MENU = get("menu_fps_cap");
+              public static final Feature IDLE = get("idle_fps_cap");
+              public static final Feature THERMAL = get("thermal_governor");
+              public static final Feature BATTERY = get("battery_saver_cap");
+              public static final Feature LOWTEMP = get("low_temp_mode");
+              public static final Feature TOOLTIP = get("tooltip_cache");
+              public static final Feature LIGHTMAP = get("lightmap_tick_divider");
+              public static final Feature ANIM = get("animation_tick_divider");
+              public static final Feature ENTITY = get("entity_lod_master");
+              public static final Feature LABEL = get("entity_label_lod");
+              public static final Feature ARMOR = get("armor_layer_lod");
+              public static final Feature ELYTRA = get("elytra_layer_lod");
+              public static final Feature CAPE = get("cape_layer_lod");
+              public static final Feature HELD = get("held_item_lod");
+              public static final Feature HEAD = get("head_layer_lod");
+              public static final Feature STUCK = get("stuck_objects_lod");
+              public static final Feature FIRE = get("fire_overlay_lod");
+              public static final Feature PARROT = get("shoulder_parrot_lod");
+              public static final Feature SLIME = get("slime_overlay_lod");
+              public static final Feature EYES = get("eyes_layer_lod");
+              public static final Feature OUTER = get("player_outer_layer_lod");
+              public static final Feature FISHING = get("fishing_line_lod");
+              public static final Feature LEASH = get("leash_lod");
+              public static final Feature DECOR = get("block_decor_lod");
+              public static final Feature BEBEHIND = get("be_behind_camera_cull");
+              public static final Feature ENCHANT = get("enchant_book_lod");
+              public static final Feature LECTERN = get("lectern_book_lod");
+              public static final Feature CAMPFIRE = get("campfire_items_lod");
+              public static final Feature FRAMEMAP = get("item_frame_map_lod");
+              public static final Feature PCOLL = get("particle_collision_lod");
+              public static final Feature DISPLAY = get("display_tick_divider");
+              public static final Feature RAIN = get("rain_splash_divider");
+              public static final Feature SMOKE = get("campfire_smoke_lifetime");
+              public static final Feature CRAM = get("client_cramming_skip");
+              public static final Feature LISTENER = get("sound_listener_throttle");
+              public static final Feature INAUDIBLE = get("inaudible_sound_cull");
+              public static final Feature GC = get("gc_on_load");
+              public static final Feature GUARD = get("heap_pressure_guard");
+              public static final Feature SKIN = get("skin_texture_cleanup");
+              public static final Feature LOGDEDUP = get("log_dedup");
+              public static final Feature TOD = get("time_of_day");
+              public static final Feature LEAVES = get("leaves_quality");
+              public static final Feature MIP = get("mipmap_type");
+              public static final Feature ANISO = get("anisotropic");
+              public static final Feature AUTOSAVE = get("autosave_ticks");
+              public static final Feature DYN = get("dynamic_lights");
+              public static final Feature CHAT = get("chat_shadow");
+              public static final Feature BRIDGE = get("settings_bridge");
+              public static final Feature SURFACE = get("surface_depth");
+
+              /** Called by the UI after a manual edit: switches the profile to "custom" and applies side effects. */
+              public static void changed(Feature f) {
+                  Cfg.profile = "custom";
+                  Cfg.dirty = true;
+                  applyOne(f);
+              }
+
+              /** Applies side effects of a feature (leaves, mipmaps, surface depth...). Never throws. */
+              public static void applyOne(Feature f) {
+                  try {
+                      Optix.apply(f);
+                      SurfaceDepth.apply(f);
+                  } catch (Throwable t) {
+                      f.fail(t);
+                  }
+              }
+
+              /** True on the ticks where a divider-style feature should do its work. */
+              public static boolean every(Feature f) {
+                  int n = Math.max(1, f.val);
+                  return n <= 1 || ticks % n == 0;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/FeatureTable.java"
+          package dev.requiem.core;
+
+          /** GENERATED from the feature table: id, category, risk, defOn, defVal, min, max, step, unit, status, choices. */
+          final class FeatureTable {
+              private FeatureTable() {}
+
+              static final String[][] ROWS = {
+                  {"frame_budget", "emergency", "SAFE", "1", "15", "0", "0", "0", "dms", "unv", "5,10,15,20,30,50"},
+                  {"frame_pacer_sleep", "power", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"refresh_rate_cap", "power", "SAFE", "1", "100", "50", "100", "10", "pct", "unv", ""},
+                  {"screen_fps_cap", "power", "SAFE", "1", "60", "15", "240", "15", "fps", "unv", ""},
+                  {"pause_fps_cap", "power", "SAFE", "1", "30", "5", "120", "5", "fps", "unv", ""},
+                  {"menu_fps_cap", "power", "SAFE", "1", "60", "15", "240", "15", "fps", "unv", ""},
+                  {"idle_fps_cap", "power", "SAFE", "1", "15", "5", "60", "5", "fps", "unv", ""},
+                  {"thermal_governor", "power", "SAFE", "1", "42", "35", "55", "1", "c", "unv", ""},
+                  {"battery_saver_cap", "power", "SAFE", "1", "20", "5", "50", "5", "pct", "unv", ""},
+                  {"low_temp_mode", "power", "SAFE", "1", "60", "30", "90", "10", "pct", "unv", ""},
+                  {"gui_status_batch", "gui", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"gui_mount_health_batch", "gui", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"gui_bossbar_batch", "gui", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"tooltip_cache", "gui", "EXP", "0", "250", "50", "1000", "50", "ms", "unv", ""},
+                  {"debug_hud_cache", "gui", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"lightmap_tick_divider", "render", "EXP", "0", "2", "1", "8", "1", "ticks", "unv", ""},
+                  {"animation_tick_divider", "render", "EXP", "0", "2", "1", "8", "1", "ticks", "unv", ""},
+                  {"particles_empty_skip", "render", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"end_portal_layers", "render", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"lazy_search_index", "render", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"entity_lod_master", "entity", "MID", "1", "0", "0", "0", "0", "none", "unv", ""},
+                  {"entity_label_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"armor_layer_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"elytra_layer_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"cape_layer_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"held_item_lod", "entity", "MID", "1", "40", "8", "128", "8", "blocks", "unv", ""},
+                  {"head_layer_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"stuck_objects_lod", "entity", "MID", "1", "32", "8", "128", "8", "blocks", "unv", ""},
+                  {"fire_overlay_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"shoulder_parrot_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"slime_overlay_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"eyes_layer_lod", "entity", "MID", "1", "64", "8", "128", "8", "blocks", "unv", ""},
+                  {"player_outer_layer_lod", "entity", "MID", "1", "32", "8", "128", "8", "blocks", "unv", ""},
+                  {"fishing_line_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"leash_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"block_decor_lod", "entity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"be_behind_camera_cull", "blockentity", "EXP", "0", "12", "4", "32", "4", "blocks", "unv", ""},
+                  {"enchant_book_lod", "blockentity", "MID", "1", "32", "8", "96", "8", "blocks", "unv", ""},
+                  {"lectern_book_lod", "blockentity", "MID", "1", "32", "8", "96", "8", "blocks", "unv", ""},
+                  {"campfire_items_lod", "blockentity", "MID", "1", "24", "8", "96", "8", "blocks", "unv", ""},
+                  {"item_frame_map_lod", "blockentity", "MID", "1", "48", "8", "128", "8", "blocks", "unv", ""},
+                  {"particle_offscreen_cull", "particles", "SAFE", "0", "0", "0", "0", "0", "none", "na", ""},
+                  {"particle_collision_lod", "particles", "EXP", "0", "24", "8", "64", "4", "blocks", "unv", ""},
+                  {"display_tick_divider", "particles", "MID", "1", "2", "1", "8", "1", "ticks", "unv", ""},
+                  {"rain_splash_divider", "particles", "MID", "1", "2", "1", "8", "1", "ticks", "unv", ""},
+                  {"campfire_smoke_lifetime", "particles", "MID", "1", "60", "20", "100", "10", "pct", "unv", ""},
+                  {"client_cramming_skip", "particles", "EXP", "0", "24", "8", "64", "4", "blocks", "unv", ""},
+                  {"sound_listener_throttle", "sound", "EXP", "0", "50", "10", "200", "10", "ms", "unv", ""},
+                  {"inaudible_sound_cull", "sound", "EXP", "0", "200", "100", "400", "50", "pct", "unv", ""},
+                  {"gc_on_load", "memory", "SAFE", "1", "70", "50", "95", "5", "pct", "unv", ""},
+                  {"heap_pressure_guard", "memory", "SAFE", "1", "85", "60", "95", "5", "pct", "unv", ""},
+                  {"skin_texture_cleanup", "memory", "MID", "1", "0", "0", "0", "0", "none", "unv", ""},
+                  {"log_dedup", "memory", "SAFE", "1", "5", "1", "60", "1", "s", "unv", ""},
+                  {"time_of_day", "optix", "EXP", "0", "1", "0", "0", "0", "none", "unv", "1,2"},
+                  {"leaves_quality", "optix", "MID", "0", "1", "0", "0", "0", "none", "ver", "0,1"},
+                  {"mipmap_type", "optix", "MID", "0", "3", "0", "0", "0", "none", "unv", "0,1,2,3"},
+                  {"anisotropic", "optix", "MID", "0", "4", "0", "0", "0", "none", "unv", "2,4,8,16"},
+                  {"autosave_ticks", "optix", "MID", "0", "6000", "0", "0", "0", "ticks", "unv", "1200,2400,3600,6000,9000,12000"},
+                  {"dynamic_lights", "optix", "EXP", "0", "14", "1", "15", "1", "lvl", "unv", ""},
+                  {"chat_shadow", "optix", "MID", "0", "0", "0", "0", "0", "none", "unv", ""},
+                  {"settings_bridge", "optix", "MID", "1", "0", "0", "0", "0", "none", "unv", ""},
+                  {"surface_depth", "surface", "MID", "1", "3", "0", "0", "0", "none", "ver", "1,2,3,4,5,8,16"}
+              };
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/hooks"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/hooks/GatedList.java"
+          package dev.requiem.core.hooks;
+
+          import java.util.ArrayList;
+          import java.util.Collection;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.function.Consumer;
+
+          /**
+           * Drop-in replacement for LivingEntityRenderer.layers. While LayerGate.mask is non-zero (i.e. only during the
+           * submit() of an entity that is beyond a LOD distance) iteration skips the layers selected by the mask.
+           */
+          final class GatedList extends ArrayList<Object> {
+              private static final long serialVersionUID = 1L;
+
+              GatedList(Collection<?> source) {
+                  super(source);
+              }
+
+              private static boolean hit(Object layer) {
+                  int m = LayerGate.mask;
+                  return m != 0 && (m & LayerGate.category(layer.getClass())) != 0;
+              }
+
+              @Override
+              public Iterator<Object> iterator() {
+                  if (LayerGate.mask == 0) return super.iterator();
+                  Iterator<Object> it = super.iterator();
+                  List<Object> out = new ArrayList<>(size());
+                  while (it.hasNext()) {
+                      Object o = it.next();
+                      if (!hit(o)) out.add(o);
+                  }
+                  return out.iterator();
+              }
+
+              @Override
+              public void forEach(Consumer<? super Object> action) {
+                  Iterator<Object> it = iterator();
+                  while (it.hasNext()) action.accept(it.next());
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/hooks"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/hooks/LayerGate.java"
+          package dev.requiem.core.hooks;
+
+          import java.lang.reflect.Field;
+          import java.util.Collection;
+          import java.util.Collections;
+          import java.util.Set;
+          import java.util.WeakHashMap;
+
+          import dev.requiem.core.Feature;
+          import dev.requiem.core.Features;
+          import dev.requiem.core.Perf;
+          import dev.requiem.core.Reflect;
+
+          /**
+           * Entity LOD for the 26.x RenderState architecture.
+           * <p>
+           * RequiemMixinPlugin injects calls into LivingEntityRenderer.submit(state, ...) and ItemFrameRenderer.submit(state, ...)
+           * by bytecode (method name only, no descriptor), so a changed parameter type cannot break the hook.
+           * enter() receives the finished EntityRenderState: it edits flat state fields by distance and sets a layer mask
+           * that GatedList uses to skip RenderLayers for this one entity.
+           */
+          public final class LayerGate {
+              private LayerGate() {}
+
+              public static final int ARMOR = 1, WINGS = 2, CAPE = 4, HELD = 8, HEAD = 16, STUCK = 32, PARROT = 64, SLIME = 128, EYES = 256, DECOR = 512;
+
+              /** Render-thread only. */
+              public static int mask;
+
+              private static final Set<Object> INSTALLED = Collections.newSetFromMap(new WeakHashMap<>());
+              private static final String[] OUTER = {"showHat", "showJacket", "showLeftSleeve", "showRightSleeve", "showLeftPants", "showRightPants"};
+
+              private static final ClassValue<Integer> CAT = new ClassValue<>() {
+                  @Override
+                  protected Integer computeValue(Class<?> c) {
+                      String n = c.getSimpleName();
+                      if (n.contains("Armor")) return ARMOR;
+                      if (n.contains("Wings") || n.contains("Elytra")) return WINGS;
+                      if (n.contains("Cape")) return CAPE;
+                      if (n.contains("ItemInHand")) return HELD;
+                      if (n.contains("CustomHead")) return HEAD;
+                      if (n.contains("ArrowLayer") || n.contains("BeeStinger") || n.contains("StuckIn")) return STUCK;
+                      if (n.contains("ParrotOnShoulder")) return PARROT;
+                      if (n.contains("SlimeOuter")) return SLIME;
+                      if (n.contains("Eyes")) return EYES;
+                      if (n.equals("CarriedBlockLayer") || n.contains("MushroomCowMushroom") || n.contains("SnowGolemHead") || n.contains("IronGolemFlower")) return DECOR;
+                      return 0;
+                  }
+              };
+
+              public static int category(Class<?> layerClass) {
+                  return CAT.get(layerClass);
+              }
+
+              private static void install(Object renderer) throws Exception {
+                  if (INSTALLED.contains(renderer)) return;
+                  Field f = Reflect.field(renderer.getClass(), "layers");
+                  if (f == null) throw new IllegalStateException("LivingEntityRenderer.layers field not found");
+                  Object cur = f.get(renderer);
+                  if (!(cur instanceof GatedList)) f.set(renderer, new GatedList((Collection<?>) cur));
+                  INSTALLED.add(renderer);
+              }
+
+              /** Injected at the start of LivingEntityRenderer.submit. */
+              public static void enter(Object renderer, Object state) {
+                  mask = 0;
+                  Feature master = Features.ENTITY;
+                  if (!master.active()) return;
+                  long t0 = Perf.begin();
+                  try {
+                      install(renderer);
+                      double d2 = Lod.distSq(state);
+                      if (d2 == d2) {
+                          int m = 0;
+                          if (Lod.far(Features.ARMOR, d2)) m |= ARMOR;
+                          if (Lod.far(Features.ELYTRA, d2)) m |= WINGS;
+                          if (Lod.far(Features.CAPE, d2)) m |= CAPE;
+                          if (Lod.far(Features.HELD, d2)) m |= HELD;
+                          if (Lod.far(Features.HEAD, d2)) m |= HEAD;
+                          if (Lod.far(Features.STUCK, d2)) m |= STUCK;
+                          if (Lod.far(Features.PARROT, d2)) m |= PARROT;
+                          if (Lod.far(Features.SLIME, d2)) m |= SLIME;
+                          if (Lod.far(Features.EYES, d2)) m |= EYES;
+                          if (Lod.far(Features.DECOR, d2)) m |= DECOR;
+                          mask = m;
+
+                          String sn = state.getClass().getSimpleName();
+                          boolean avatar = sn.contains("Avatar") || sn.contains("Player");
+                          if (!avatar && !sn.contains("ArmorStand") && Lod.far(Features.LABEL, d2)) Reflect.set(state, "nameTag", null);
+                          if (Lod.far(Features.FIRE, d2)) Reflect.set(state, "displayFireAnimation", Boolean.FALSE);
+                          if (Lod.far(Features.LEASH, d2)) Reflect.set(state, "leashStates", null);
+                          if (avatar) {
+                              if (Lod.far(Features.CAPE, d2)) Reflect.set(state, "showCape", Boolean.FALSE);
+                              if (Lod.far(Features.OUTER, d2)) for (String n : OUTER) Reflect.set(state, n, Boolean.FALSE);
+                          }
+                      }
+                  } catch (Throwable t) {
+                      mask = 0;
+                      master.fail(t);
+                  }
+                  Perf.end(master, t0);
+              }
+
+              /** Injected before every RETURN of LivingEntityRenderer.submit. */
+              public static void exit() {
+                  mask = 0;
+              }
+
+              /** Injected at the start of ItemFrameRenderer.submit: drops the map but keeps the frame. */
+              public static void itemFrame(Object renderer, Object state) {
+                  Feature f = Features.FRAMEMAP;
+                  if (!f.active()) return;
+                  try {
+                      double d2 = Lod.distSq(state);
+                      if (d2 == d2 && d2 > Lod.limitSq(f) && Reflect.get(state, "mapId") != null) Reflect.set(state, "mapId", null);
+                  } catch (Throwable t) {
+                      f.fail(t);
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/hooks"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/hooks/Lod.java"
+          package dev.requiem.core.hooks;
+
+          import java.lang.reflect.Field;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          import dev.requiem.core.Feature;
+          import dev.requiem.core.Features;
+          import dev.requiem.core.Perf;
+          import dev.requiem.core.Power;
+          import dev.requiem.core.Reflect;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.resources.sounds.SoundInstance;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.level.block.Block;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.entity.BlockEntity;
+          import net.minecraft.world.phys.Vec3;
+
+          /** Shared helpers for the distance-based features (block entities, particles, sound, dynamic light...). */
+          public final class Lod {
+              private Lod() {}
+
+              // ------------------------------------------------------------------ distances
+
+              /** low_temp_mode scales every LOD distance of this mod. */
+              public static double scale() {
+                  return Power.lowTemp() ? Features.LOWTEMP.val / 100.0 : 1.0;
+              }
+
+              public static double limitSq(Feature f) {
+                  double d = f.val * scale();
+                  return d * d;
+              }
+
+              public static boolean far(Feature f, double d2) {
+                  return f.active() && d2 > limitSq(f);
+              }
+
+              private static final ClassValue<Field[]> XYZ = new ClassValue<>() {
+                  @Override
+                  protected Field[] computeValue(Class<?> c) {
+                      return new Field[] {Reflect.field(c, "x"), Reflect.field(c, "y"), Reflect.field(c, "z")};
+                  }
+              };
+
+              /** Squared distance between an EntityRenderState (fields x, y, z) and the camera entity; NaN if unknown. */
+              public static double distSq(Object state) {
+                  Field[] f = XYZ.get(state.getClass());
+                  if (f[0] == null || f[1] == null || f[2] == null) return Double.NaN;
+                  Entity cam = Minecraft.getInstance().getCameraEntity();
+                  if (cam == null) return Double.NaN;
+                  try {
+                      double dx = f[0].getDouble(state) - cam.getX();
+                      double dy = f[1].getDouble(state) - cam.getY();
+                      double dz = f[2].getDouble(state) - cam.getZ();
+                      return dx * dx + dy * dy + dz * dz;
+                  } catch (Throwable t) {
+                      return Double.NaN;
+                  }
+              }
+
+              // ------------------------------------------------------------------ block entities
+
+              private static final ClassValue<Integer> BE_CAT = new ClassValue<>() {
+                  @Override
+                  protected Integer computeValue(Class<?> c) {
+                      switch (c.getSimpleName()) {
+                          case "EnchantingTableBlockEntity": return 1;
+                          case "LecternBlockEntity": return 2;
+                          case "CampfireBlockEntity": return 3;
+                          case "BeaconBlockEntity":
+                          case "TheEndGatewayBlockEntity":
+                          case "StructureBlockEntity":
+                          case "TheEndPortalBlockEntity": return 9;
+                          default: return 0;
+                      }
+                  }
+              };
+
+              /** True = this block entity should not get a renderer this frame (BlockEntityRenderDispatcher.getRenderer returns null). */
+              public static boolean hideBlockEntity(BlockEntity be) {
+                  Entity cam = Minecraft.getInstance().getCameraEntity();
+                  if (cam == null) return false;
+                  int cat = BE_CAT.get(be.getClass());
+                  long t0 = Perf.begin();
+                  try {
+                      BlockPos p = be.getBlockPos();
+                      double dx = p.getX() + 0.5 - cam.getX(), dy = p.getY() + 0.5 - cam.getEyeY(), dz = p.getZ() + 0.5 - cam.getZ();
+                      double d2 = dx * dx + dy * dy + dz * dz;
+                      if (cat == 1 && far(Features.ENCHANT, d2)) return true;
+                      if (cat == 2 && far(Features.LECTERN, d2)) return true;
+                      if (cat == 3 && far(Features.CAMPFIRE, d2)) return true;
+                      if (cat != 9 && Features.BEBEHIND.active() && d2 > limitSq(Features.BEBEHIND)) {
+                          Vec3 v = cam.getViewVector(1.0F);
+                          double dot = (dx * v.x + dy * v.y + dz * v.z) / Math.sqrt(d2);
+                          if (dot < -0.35) return true;
+                      }
+                      return false;
+                  } catch (Throwable t) {
+                      Features.BEBEHIND.fail(t);
+                      return false;
+                  } finally {
+                      Perf.end(Features.BEBEHIND, t0);
+                  }
+              }
+
+              // ------------------------------------------------------------------ entities
+
+              /** EntityRenderer.shouldRender hook: hides far fishing hooks (and their lines) of OTHER players. */
+              public static boolean hideFishing(Entity e, double camX, double camY, double camZ) {
+                  if (!Features.FISHING.active()) return false;
+                  try {
+                      if (!e.getClass().getSimpleName().equals("FishingHook")) return false;
+                      if (e.distanceToSqr(camX, camY, camZ) <= limitSq(Features.FISHING)) return false;
+                      return Reflect.call(e, "getPlayerOwner") != Minecraft.getInstance().player;
+                  } catch (Throwable t) {
+                      Features.FISHING.fail(t);
+                      return false;
+                  }
+              }
+
+              /** client_cramming_skip: only for entities that live on the client level. */
+              public static boolean skipCramming(LivingEntity e) {
+                  if (!Features.CRAM.active()) return false;
+                  try {
+                      if (!e.level().isClientSide()) return false;
+                      var p = Minecraft.getInstance().player;
+                      return p != null && e != p && e.distanceToSqr(p) > limitSq(Features.CRAM);
+                  } catch (Throwable t) {
+                      Features.CRAM.fail(t);
+                      return false;
+                  }
+              }
+
+              // ------------------------------------------------------------------ particles
+
+              public static boolean particleFar(double x, double y, double z) {
+                  if (!Features.PCOLL.active()) return false;
+                  Entity cam = Minecraft.getInstance().getCameraEntity();
+                  if (cam == null) return false;
+                  double dx = x - cam.getX(), dy = y - cam.getY(), dz = z - cam.getZ();
+                  return dx * dx + dy * dy + dz * dz > limitSq(Features.PCOLL);
+              }
+
+              /** Cozy campfire smoke lives ~80-130 ticks, signal smoke 280+; only the short-lived one is shortened. */
+              public static void campfire(Object particle) {
+                  if (!Features.SMOKE.active()) return;
+                  try {
+                      Field f = Reflect.field(particle.getClass(), "lifetime");
+                      if (f == null) {
+                          Features.SMOKE.disable("Particle.lifetime field not found");
+                          return;
+                      }
+                      int l = f.getInt(particle);
+                      if (l < 200) f.setInt(particle, Math.max(8, l * Features.SMOKE.val / 100));
+                  } catch (Throwable t) {
+                      Features.SMOKE.fail(t);
+                  }
+              }
+
+              // ------------------------------------------------------------------ sound
+
+              private static long lastListener;
+              private static Object notStarted;
+              private static boolean notStartedResolved;
+
+              /** sound_listener_throttle: true = skip this listener update. */
+              public static boolean throttleListener() {
+                  if (!Features.LISTENER.active()) return false;
+                  long now = System.nanoTime() / 1_000_000L;
+                  if (now - lastListener < Features.LISTENER.val) return true;
+                  lastListener = now;
+                  return false;
+              }
+
+              /** inaudible_sound_cull: returns SoundEngine.PlayResult.NOT_STARTED when the sound is beyond its attenuation range, else null. */
+              public static Object soundCullResult(SoundInstance si) {
+                  if (!Features.INAUDIBLE.active()) return null;
+                  try {
+                      if (si.isRelative() || String.valueOf(si.getAttenuation()).equals("NONE")) return null;
+                      Entity cam = Minecraft.getInstance().getCameraEntity();
+                      if (cam == null) return null;
+                      double range = Math.max(si.getVolume(), 1.0F) * 16.0 * Features.INAUDIBLE.val / 100.0;
+                      double dx = si.getX() - cam.getX(), dy = si.getY() - cam.getY(), dz = si.getZ() - cam.getZ();
+                      if (dx * dx + dy * dy + dz * dz <= range * range) return null;
+                      if (!notStartedResolved) {
+                          notStartedResolved = true;
+                          try {
+                              Class<?> pr = Class.forName("net.minecraft.client.sounds.SoundEngine$PlayResult", false, si.getClass().getClassLoader());
+                              for (Object c : pr.getEnumConstants()) if (c.toString().equals("NOT_STARTED")) notStarted = c;
+                          } catch (Throwable ignored) {
+                          }
+                          if (notStarted == null) Features.INAUDIBLE.disable("SoundEngine.PlayResult.NOT_STARTED not found in this build");
+                      }
+                      return notStarted;
+                  } catch (Throwable t) {
+                      Features.INAUDIBLE.fail(t);
+                      return null;
+                  }
+              }
+
+              // ------------------------------------------------------------------ dynamic light (entity models only)
+
+              private static final Map<Item, Integer> ITEM_LIGHT = new ConcurrentHashMap<>();
+
+              public static void clearCaches() {
+                  ITEM_LIGHT.clear();
+              }
+
+              private static int itemLight(ItemStack st) {
+                  if (st == null || st.isEmpty()) return 0;
+                  Item it = st.getItem();
+                  return ITEM_LIGHT.computeIfAbsent(it, k -> {
+                      try {
+                          Block b = Block.byItem(it);
+                          if (b == null || b == Blocks.AIR) return 0;
+                          Object r = Reflect.call(b.defaultBlockState(), "getLightEmission");
+                          return r instanceof Integer i ? i : 0;
+                      } catch (Throwable t) {
+                          return 0;
+                      }
+                  });
+              }
+
+              /**
+               * Raises only the block-light channel of an entity's packed light (block &lt;&lt; 4 | sky &lt;&lt; 20).
+               * The world itself is never lit: this value is used for entity models only.
+               * Returns null when nothing changes.
+               */
+              public static Integer dynLight(Entity e, int packed) {
+                  if (!Features.DYN.active()) return null;
+                  long t0 = Perf.begin();
+                  try {
+                      int lvl = 0;
+                      if (e instanceof ItemEntity ie) lvl = itemLight(ie.getItem());
+                      else if (e instanceof LivingEntity le) lvl = Math.max(itemLight(le.getMainHandItem()), itemLight(le.getOffhandItem()));
+                      lvl = Math.min(lvl, Features.DYN.val);
+                      if (lvl <= 0) return null;
+                      int block = (packed >> 4) & 15;
+                      if (lvl <= block) return null;
+                      return (packed & ~(15 << 4)) | (lvl << 4);
+                  } catch (Throwable t) {
+                      Features.DYN.fail(t);
+                      return null;
+                  } finally {
+                      Perf.end(Features.DYN, t0);
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/hooks"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/hooks/TooltipCache.java"
+          package dev.requiem.core.hooks;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          import dev.requiem.core.Features;
+          import dev.requiem.core.Perf;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.TooltipFlag;
+
+          /** tooltip_cache: caches ItemStack tooltip lines for N ms and always hands out a COPY so other mods cannot corrupt the cache. */
+          public final class TooltipCache {
+              private TooltipCache() {}
+
+              private record Entry(long time, List<Component> lines) {}
+
+              private static final Map<Long, Entry> MAP = new ConcurrentHashMap<>();
+
+              private static long key(ItemStack s, TooltipFlag f) {
+                  long k = 31L * s.getItem().hashCode() + s.getCount();
+                  k = 31L * k + s.getComponents().hashCode();
+                  k = 31L * k + (f.isAdvanced() ? 1 : 0) + (f.isCreative() ? 2 : 0);
+                  return k;
+              }
+
+              public static List<Component> get(ItemStack s, TooltipFlag f) {
+                  if (!Features.TOOLTIP.active()) return null;
+                  long t0 = Perf.begin();
+                  try {
+                      long k = key(s, f);
+                      Entry e = MAP.get(k);
+                      if (e == null) return null;
+                      if (System.currentTimeMillis() - e.time() > Features.TOOLTIP.val) {
+                          MAP.remove(k);
+                          return null;
+                      }
+                      return new ArrayList<>(e.lines());
+                  } catch (Throwable t) {
+                      Features.TOOLTIP.fail(t);
+                      return null;
+                  } finally {
+                      Perf.end(Features.TOOLTIP, t0);
+                  }
+              }
+
+              public static void put(ItemStack s, TooltipFlag f, List<Component> lines) {
+                  if (lines == null || !Features.TOOLTIP.active()) return;
+                  try {
+                      if (MAP.size() > 256) MAP.clear();
+                      MAP.put(key(s, f), new Entry(System.currentTimeMillis(), new ArrayList<>(lines)));
+                  } catch (Throwable t) {
+                      Features.TOOLTIP.fail(t);
+                  }
+              }
+
+              public static void clear() {
+                  MAP.clear();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/LogDedup.java"
+          package dev.requiem.core;
+
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+
+          import org.apache.logging.log4j.LogManager;
+          import org.apache.logging.log4j.core.LogEvent;
+          import org.apache.logging.log4j.core.Logger;
+          import org.apache.logging.log4j.core.filter.AbstractFilter;
+
+          /** log_dedup: drops identical log lines (without throwable) inside a time window. */
+          public final class LogDedup extends AbstractFilter {
+              private final Map<String, Long> seen = new LinkedHashMap<>(256, 0.75f, false) {
+                  @Override
+                  protected boolean removeEldestEntry(Map.Entry<String, Long> e) {
+                      return size() > 512;
+                  }
+              };
+
+              public static void install() {
+                  try {
+                      org.apache.logging.log4j.Logger root = LogManager.getRootLogger();
+                      if (root instanceof Logger l) l.addFilter(new LogDedup());
+                  } catch (Throwable t) {
+                      Features.LOGDEDUP.fail(t);
+                  }
+              }
+
+              @Override
+              public Result filter(LogEvent event) {
+                  try {
+                      if (!Features.LOGDEDUP.active() || event.getThrown() != null || event.getMessage() == null) return Result.NEUTRAL;
+                      String key = event.getLoggerName() + '|' + event.getLevel() + '|' + event.getMessage().getFormattedMessage();
+                      long now = System.currentTimeMillis();
+                      long window = Features.LOGDEDUP.val * 1000L;
+                      synchronized (seen) {
+                          Long last = seen.get(key);
+                          if (last != null && now - last < window) return Result.DENY;
+                          seen.put(key, now);
+                      }
+                  } catch (Throwable t) {
+                      Features.LOGDEDUP.fail(t);
+                  }
+                  return Result.NEUTRAL;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Memory.java"
+          package dev.requiem.core;
+
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Modifier;
+
+          import dev.requiem.core.hooks.Lod;
+          import dev.requiem.core.hooks.TooltipCache;
+          import net.minecraft.client.Minecraft;
+
+          /** Block Z (memory, GC, I/O). */
+          public final class Memory {
+              private Memory() {}
+
+              public static volatile boolean heapLow;
+              private static int highCount;
+              private static long lastGc;
+
+              public static double usedPct() {
+                  Runtime r = Runtime.getRuntime();
+                  return (r.totalMemory() - r.freeMemory()) * 100.0 / r.maxMemory();
+              }
+
+              private static boolean isLoading(Object screen) {
+                  if (screen == null) return false;
+                  String n = screen.getClass().getSimpleName();
+                  return n.contains("Loading") || n.contains("Receiving") || n.contains("GenericMessage") || n.contains("Progress") || n.contains("Connect");
+              }
+
+              public static void tick(Minecraft mc) {
+                  long t = Features.ticks;
+                  if (t % 20 == 0 && Features.GC.active() && isLoading(Reflect.currentScreen())) {
+                      long now = System.currentTimeMillis();
+                      if (now - lastGc > 90_000 && usedPct() >= Features.GC.val) {
+                          lastGc = now;
+                          RequiemCore.LOG.info("[RequiemCore] gc_on_load: heap {}%, running System.gc() once", (int) usedPct());
+                          System.gc();
+                      }
+                  }
+                  if (t % 100 != 0) return;
+                  if (Features.GUARD.active()) {
+                      double u = usedPct();
+                      if (u >= Features.GUARD.val) {
+                          if (++highCount >= 3) {
+                              highCount = 0;
+                              clearCaches();
+                              heapLow = true;
+                              RequiemCore.LOG.warn("[RequiemCore] heap pressure ({}%): caches cleared, low_temp enabled", (int) u);
+                          }
+                      } else {
+                          highCount = 0;
+                          if (u < Features.GUARD.val - 15) heapLow = false;
+                      }
+                  } else {
+                      heapLow = false;
+                      highCount = 0;
+                  }
+              }
+
+              public static void clearCaches() {
+                  TooltipCache.clear();
+                  Lod.clearCaches();
+              }
+
+              /** skin_texture_cleanup: runs after leaving a server. */
+              public static void onDisconnect() {
+                  if (!Features.SKIN.active()) return;
+                  try {
+                      Object sm = Reflect.call(Minecraft.getInstance(), "getSkinManager");
+                      if (sm == null) {
+                          Features.SKIN.disable("Minecraft.getSkinManager() not found");
+                          return;
+                      }
+                      int n = scan(sm, 0);
+                      RequiemCore.LOG.info("[RequiemCore] skin_texture_cleanup: invalidated {} skin cache(s)", n);
+                  } catch (Throwable t) {
+                      Features.SKIN.fail(t);
+                  }
+              }
+
+              private static int scan(Object o, int depth) {
+                  int n = 0;
+                  for (Class<?> c = o.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                      for (Field f : c.getDeclaredFields()) {
+                          if (Modifier.isStatic(f.getModifiers())) continue;
+                          try {
+                              f.setAccessible(true);
+                              Object v = f.get(o);
+                              if (v == null) continue;
+                              String cn = v.getClass().getName();
+                              Method m = cn.contains("caffeine") ? Reflect.method(v.getClass(), "invalidateAll", 0) : null;
+                              if (m != null) {
+                                  m.invoke(v);
+                                  n++;
+                              } else if (depth < 1 && cn.startsWith("net.minecraft")) {
+                                  n += scan(v, depth + 1);
+                              }
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
+                  return n;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/AnimateTickMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Features;
+          import net.minecraft.client.multiplayer.ClientLevel;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** display_tick_divider: random client-side block effects every N ticks. */
+          @Mixin(ClientLevel.class)
+          public abstract class AnimateTickMixin {
+              @Inject(method = "animateTick", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$divide(CallbackInfo ci) {
+                  if (Features.DISPLAY.active() && !Features.every(Features.DISPLAY)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/AtlasAnimMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Features;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** animation_tick_divider: animated atlas textures every N ticks. */
+          @Mixin(targets = "net.minecraft.client.renderer.texture.TextureAtlas")
+          public abstract class AtlasAnimMixin {
+              @Inject(method = {"cycleAnimationFrames", "tick"}, at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$divide(CallbackInfo ci) {
+                  if (Features.ANIM.active() && !Features.every(Features.ANIM)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/BlockEntityDispatchMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.world.level.block.entity.BlockEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /**
+           * Block entity LODs and behind-camera cull. Returning "no renderer" is the vanilla path for block entities that
+           * must not be drawn, so no render state is extracted for them.
+           */
+          @Mixin(targets = "net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher")
+          public abstract class BlockEntityDispatchMixin {
+              @Inject(method = "getRenderer", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$lod(BlockEntity blockEntity, CallbackInfoReturnable<Object> cir) {
+                  if (cir.getReturnValue() != null && Lod.hideBlockEntity(blockEntity)) cir.setReturnValue(null);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/CampfireSmokeMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** campfire_smoke_lifetime. */
+          @Mixin(targets = "net.minecraft.client.particle.CampfireSmokeParticle")
+          public abstract class CampfireSmokeMixin {
+              @Inject(method = "<init>", at = @At("RETURN"), require = 0)
+              private void requiem$shorten(CallbackInfo ci) {
+                  Lod.campfire(this);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/ChatScopeMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Optix;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** Marks "we are inside the chat component" for chat_shadow (26.x draws it in extractRenderState). */
+          @Mixin(targets = "net.minecraft.client.gui.components.ChatComponent")
+          public abstract class ChatScopeMixin {
+              @Inject(method = {"extractRenderState", "render"}, at = @At("HEAD"), require = 0)
+              private void requiem$enter(CallbackInfo ci) {
+                  Optix.chatDepth++;
+              }
+
+              @Inject(method = {"extractRenderState", "render"}, at = @At("RETURN"), require = 0)
+              private void requiem$leave(CallbackInfo ci) {
+                  if (Optix.chatDepth > 0) Optix.chatDepth--;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/ChatShadowMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Features;
+          import dev.requiem.core.Optix;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          /** chat_shadow: text drawn while the chat component is on the stack gets no drop shadow. */
+          @Mixin(targets = "net.minecraft.client.gui.GuiGraphicsExtractor")
+          public abstract class ChatShadowMixin {
+              @ModifyVariable(method = "text", at = @At("HEAD"), argsOnly = true, ordinal = 0, require = 0)
+              private boolean requiem$noShadow(boolean shadow) {
+                  return Optix.chatDepth > 0 && Features.CHAT.active() ? false : shadow;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/CrammingMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.world.entity.LivingEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** client_cramming_skip: only client-side entities farther than the radius from the player. */
+          @Mixin(LivingEntity.class)
+          public abstract class CrammingMixin {
+              @Inject(method = "pushEntities", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$skip(CallbackInfo ci) {
+                  if (Lod.skipCramming((LivingEntity) (Object) this)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/DispatcherLightMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.world.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** dynamic_lights for the first-person hand (it asks the dispatcher for the player's light). */
+          @Mixin(targets = "net.minecraft.client.renderer.entity.EntityRenderDispatcher")
+          public abstract class DispatcherLightMixin {
+              @Inject(method = "getPackedLightCoords", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$light(Entity entity, float partialTick, CallbackInfoReturnable<Integer> cir) {
+                  Integer v = Lod.dynLight(entity, cir.getReturnValue());
+                  if (v != null) cir.setReturnValue(v);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/EntityLightMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.world.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** dynamic_lights: raises the block-light channel of an ENTITY's packed light only; terrain lighting is untouched. */
+          @Mixin(targets = "net.minecraft.client.renderer.entity.EntityRenderer")
+          public abstract class EntityLightMixin {
+              @Inject(method = "getPackedLightCoords", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$light(Entity entity, float partialTick, CallbackInfoReturnable<Integer> cir) {
+                  Integer v = Lod.dynLight(entity, cir.getReturnValue());
+                  if (v != null) cir.setReturnValue(v);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/EntityShouldRenderMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.client.renderer.culling.Frustum;
+          import net.minecraft.world.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** fishing_line_lod: hides far bobbers (and with them the line) of other players. */
+          @Mixin(targets = "net.minecraft.client.renderer.entity.EntityRenderer")
+          public abstract class EntityShouldRenderMixin {
+              @Inject(method = "shouldRender", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$fishing(Entity entity, Frustum frustum, double camX, double camY, double camZ, CallbackInfoReturnable<Boolean> cir) {
+                  if (cir.getReturnValue() && Lod.hideFishing(entity, camX, camY, camZ)) cir.setReturnValue(false);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/FramerateLimiterInstMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Power;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          /** 26.x vanilla FramerateLimiter (already uses parkNanos): we only lower the limit that is passed in. Instance variant. */
+          @Mixin(targets = "net.minecraft.client.FramerateLimiter")
+          public abstract class FramerateLimiterInstMixin {
+              @ModifyVariable(method = "limitDisplayFPS", at = @At("HEAD"), argsOnly = true, require = 0)
+              private int requiem$cap(int fps) {
+                  return Power.limitFrame(fps);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/FramerateLimiterStaticMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Power;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          /** Same hook for the case where limitDisplayFPS is static; exactly one of the two variants applies, the other is skipped. */
+          @Mixin(targets = "net.minecraft.client.FramerateLimiter")
+          public abstract class FramerateLimiterStaticMixin {
+              @ModifyVariable(method = "limitDisplayFPS", at = @At("HEAD"), argsOnly = true, require = 0)
+              private static int requiem$cap(int fps) {
+                  return Power.limitFrame(fps);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/ItemFrameGateMixin.java"
+          package dev.requiem.core.mixin;
+
+          import org.spongepowered.asm.mixin.Mixin;
+
+          /** Intentionally empty trigger for the ItemFrameRenderer.submit instrumentation (item_frame_map_lod). */
+          @Mixin(targets = "net.minecraft.client.renderer.entity.ItemFrameRenderer")
+          public abstract class ItemFrameGateMixin {
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/LevelBlockUpdateMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.SurfaceDepth;
+          import net.minecraft.client.multiplayer.ClientLevel;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.world.level.block.state.BlockState;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** Re-meshes the surroundings when a block changes between occluding and non-occluding (Surface Depth). */
+          @Mixin(ClientLevel.class)
+          public abstract class LevelBlockUpdateMixin {
+              @Inject(method = "sendBlockUpdated", at = @At("HEAD"), require = 0)
+              private void requiem$updated(BlockPos pos, BlockState oldState, BlockState newState, int flags, CallbackInfo ci) {
+                  SurfaceDepth.onBlockUpdated(pos, oldState, newState);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/LightmapMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Features;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** lightmap_tick_divider. */
+          @Mixin(targets = "net.minecraft.client.renderer.LightTexture")
+          public abstract class LightmapMixin {
+              @Inject(method = "tick", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$divide(CallbackInfo ci) {
+                  if (Features.LIGHTMAP.active() && !Features.every(Features.LIGHTMAP)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/LivingEntityGateMixin.java"
+          package dev.requiem.core.mixin;
+
+          import org.spongepowered.asm.mixin.Mixin;
+
+          /**
+           * Intentionally empty: it only makes Mixin load LivingEntityRenderer so that RequiemMixinPlugin.postApply
+           * can instrument submit(...) with LayerGate.enter/exit (descriptor-agnostic, see the plugin).
+           */
+          @Mixin(targets = "net.minecraft.client.renderer.entity.LivingEntityRenderer")
+          public abstract class LivingEntityGateMixin {
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/MinecraftFramerateMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Power;
+          import net.minecraft.client.Minecraft;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Minecraft.class)
+          public abstract class MinecraftFramerateMixin {
+              @Inject(method = "getFramerateLimit", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$cap(CallbackInfoReturnable<Integer> cir) {
+                  cir.setReturnValue(Power.limit(cir.getReturnValue()));
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/ParticleMoveMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** particle_collision_lod: far particles skip block collision (hasPhysics is restored right after move). */
+          @Mixin(targets = "net.minecraft.client.particle.Particle")
+          public abstract class ParticleMoveMixin {
+              @Shadow protected boolean hasPhysics;
+              @Shadow protected double x;
+              @Shadow protected double y;
+              @Shadow protected double z;
+              @Unique private boolean requiem$tmp;
+
+              @Inject(method = "move", at = @At("HEAD"), require = 0)
+              private void requiem$before(CallbackInfo ci) {
+                  if (this.hasPhysics && Lod.particleFar(this.x, this.y, this.z)) {
+                      this.hasPhysics = false;
+                      this.requiem$tmp = true;
+                  }
+              }
+
+              @Inject(method = "move", at = @At("RETURN"), require = 0)
+              private void requiem$after(CallbackInfo ci) {
+                  if (this.requiem$tmp) {
+                      this.hasPhysics = true;
+                      this.requiem$tmp = false;
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/RainMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Features;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** rain_splash_divider: splashes and rain sound every N ticks (class/method differ between 26.x layouts). */
+          @Mixin(targets = {"net.minecraft.client.renderer.WeatherEffectRenderer", "net.minecraft.client.renderer.LevelRenderer"})
+          public abstract class RainMixin {
+              @Inject(method = {"tickRainParticles", "tickRain"}, at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$divide(CallbackInfo ci) {
+                  if (Features.RAIN.active() && !Features.every(Features.RAIN)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/SodiumBlockRendererMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.SurfaceDepth;
+          import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.world.level.block.state.BlockState;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /**
+           * Surface Depth hook. Signature taken from the Sodium 26.2/stable source:
+           * BlockRenderer.renderModel(BlockStateModel model, BlockState state, BlockPos pos, BlockPos origin).
+           * If Sodium changes it, this mixin is skipped and Surface Depth reports "hook never fired".
+           */
+          @Mixin(targets = "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer")
+          public abstract class SodiumBlockRendererMixin {
+              @Inject(method = "renderModel", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$surfaceDepth(BlockStateModel model, BlockState state, BlockPos pos, BlockPos origin, CallbackInfo ci) {
+                  if (SurfaceDepth.shouldCull(state, pos)) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/SoundPlayMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import net.minecraft.client.resources.sounds.SoundInstance;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** inaudible_sound_cull: no OpenAL source is created for sounds beyond their attenuation range. */
+          @Mixin(targets = "net.minecraft.client.sounds.SoundEngine")
+          public abstract class SoundPlayMixin {
+              @Inject(method = "play", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$cull(SoundInstance sound, CallbackInfoReturnable<Object> cir) {
+                  Object result = Lod.soundCullResult(sound);
+                  if (result != null) cir.setReturnValue(result);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/SoundUpdateMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.hooks.Lod;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /** sound_listener_throttle. */
+          @Mixin(targets = "net.minecraft.client.sounds.SoundEngine")
+          public abstract class SoundUpdateMixin {
+              @Inject(method = "updateSource", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$throttle(CallbackInfo ci) {
+                  if (Lod.throttleListener()) ci.cancel();
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/TimeMixin.java"
+          package dev.requiem.core.mixin;
+
+          import dev.requiem.core.Optix;
+          import net.minecraft.world.level.Level;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** time_of_day: only for the client level (the server and spawning never see this value). */
+          @Mixin(Level.class)
+          public abstract class TimeMixin {
+              @Inject(method = "getDayTime", at = @At("RETURN"), cancellable = true, require = 0)
+              private void requiem$time(CallbackInfoReturnable<Long> cir) {
+                  Long forced = Optix.forcedTime((Level) (Object) this);
+                  if (forced != null) cir.setReturnValue(forced);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/mixin"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/mixin/TooltipMixin.java"
+          package dev.requiem.core.mixin;
+
+          import java.util.List;
+
+          import dev.requiem.core.hooks.TooltipCache;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.TooltipFlag;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** tooltip_cache. */
+          @Mixin(ItemStack.class)
+          public abstract class TooltipMixin {
+              @Inject(method = "getTooltipLines", at = @At("HEAD"), cancellable = true, require = 0)
+              private void requiem$get(Item.TooltipContext ctx, Player player, TooltipFlag flag, CallbackInfoReturnable<List<Component>> cir) {
+                  List<Component> cached = TooltipCache.get((ItemStack) (Object) this, flag);
+                  if (cached != null) cir.setReturnValue(cached);
+              }
+
+              @Inject(method = "getTooltipLines", at = @At("RETURN"), require = 0)
+              private void requiem$put(Item.TooltipContext ctx, Player player, TooltipFlag flag, CallbackInfoReturnable<List<Component>> cir) {
+                  TooltipCache.put((ItemStack) (Object) this, flag, cir.getReturnValue());
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Optix.java"
+          package dev.requiem.core;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.lang.reflect.Method;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.world.level.Level;
+
+          /** RequiemOptix: the useful OptiFine features that still make sense on top of Sodium in 26.x. */
+          public final class Optix {
+              private Optix() {}
+
+              /** > 0 while the chat component is being drawn (see ChatScopeMixin). */
+              public static volatile int chatDepth;
+
+              private static final int[] MIPMAP = {0, 2, 3, 4};
+              private static Boolean origLeaves;
+              private static Integer origMip;
+              private static boolean applied, bridgeTried;
+              private static int autosaveCounter;
+
+              public static String backend() {
+                  try {
+                      Object dev = Reflect.callStatic("com.mojang.blaze3d.systems.RenderSystem", "getDevice");
+                      Object n = dev == null ? null : Reflect.call(dev, "getBackendName");
+                      return n == null ? "unknown" : String.valueOf(n);
+                  } catch (Throwable t) {
+                      return "unknown";
+                  }
+              }
+
+              public static void apply(Feature f) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc == null || mc.options == null) return;
+                  if (f == Features.LEAVES) leaves(mc);
+                  else if (f == Features.MIP) mip(mc);
+                  else if (f == Features.ANISO) aniso(mc);
+              }
+
+              private static void reload(Minecraft mc) {
+                  if (mc.levelRenderer != null && mc.level != null) mc.levelRenderer.allChanged();
+              }
+
+              /** leaves_quality: 26.x has Options.cutoutLeaves() (confirmed in the Sodium 26.2 source). */
+              private static void leaves(Minecraft mc) {
+                  var o = mc.options.cutoutLeaves();
+                  if (Features.LEAVES.active()) {
+                      if (origLeaves == null) origLeaves = o.get();
+                      boolean want = Features.LEAVES.val == 1;
+                      if (o.get().booleanValue() != want) {
+                          o.set(want);
+                          reload(mc);
+                      }
+                  } else if (origLeaves != null) {
+                      if (o.get().booleanValue() != origLeaves.booleanValue()) {
+                          o.set(origLeaves);
+                          reload(mc);
+                      }
+                      origLeaves = null;
+                  }
+              }
+
+              /** mipmap_type: no direct GL (Blaze3D/Vulkan). Only the vanilla option is used. */
+              private static void mip(Minecraft mc) {
+                  Object oi = Reflect.call(mc.options, "mipmapLevels");
+                  if (oi == null) {
+                      Features.MIP.disable("this build has no mipmapLevels option");
+                      return;
+                  }
+                  Object cur = Reflect.call(oi, "get");
+                  if (Features.MIP.active()) {
+                      if (origMip == null && cur instanceof Integer i) origMip = i;
+                      Integer want = MIPMAP[Math.max(0, Math.min(3, Features.MIP.val))];
+                      if (!want.equals(cur)) Reflect.call(oi, "set", want);
+                  } else if (origMip != null) {
+                      if (!origMip.equals(cur)) Reflect.call(oi, "set", origMip);
+                      origMip = null;
+                  }
+              }
+
+              private static Object findOption(Object options, String part) {
+                  for (Method m : options.getClass().getMethods()) {
+                      if (m.getParameterCount() == 0 && m.getName().toLowerCase(java.util.Locale.ROOT).contains(part)
+                              && m.getReturnType().getSimpleName().equals("OptionInstance")) {
+                          try {
+                              return m.invoke(options);
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
+                  return null;
+              }
+
+              private static void aniso(Minecraft mc) {
+                  if (!Features.ANISO.active()) return;
+                  Object oi = findOption(mc.options, "nisotrop");
+                  if (oi == null) {
+                      Features.ANISO.disable("this build exposes no anisotropic option (use Video Settings -> Texture Filtering); direct GL is unsafe with Vulkan");
+                      return;
+                  }
+                  Object cur = Reflect.call(oi, "get");
+                  if (!(cur instanceof Integer ci)) {
+                      Features.ANISO.disable("anisotropic option has an unsupported type: " + (cur == null ? "null" : cur.getClass().getSimpleName()));
+                      return;
+                  }
+                  int want = Features.ANISO.val;
+                  int v = ci <= 4 ? 31 - Integer.numberOfLeadingZeros(want) : want;
+                  if (v != ci) Reflect.call(oi, "set", Integer.valueOf(v));
+              }
+
+              public static void tick(Minecraft mc) {
+                  chatDepth = 0;
+                  if (mc.options == null) return;
+                  if (!applied) {
+                      applied = true;
+                      leaves(mc);
+                      mip(mc);
+                      aniso(mc);
+                  }
+                  if (!bridgeTried && Features.BRIDGE.active() && Cfg.dir() != null && !Files.exists(Cfg.dir().resolve("bridge.done"))) {
+                      bridgeTried = true;
+                      if (Files.exists(FabricLoader.getInstance().getGameDir().resolve("optionsof.txt"))) {
+                          RequiemCore.LOG.info("[RequiemCore] settings_bridge: {}", importOptionsOf());
+                      }
+                  }
+                  if (Features.AUTOSAVE.active()) {
+                      var srv = mc.getSingleplayerServer();
+                      if (srv != null && !mc.isPaused() && ++autosaveCounter >= Features.AUTOSAVE.val) {
+                          autosaveCounter = 0;
+                          Reflect.call(srv, "execute", (Runnable) () -> Reflect.call(srv, "saveEverything", true, false, false));
+                      }
+                  } else {
+                      autosaveCounter = 0;
+                  }
+              }
+
+              /** time_of_day: forced day/night value for the CLIENT level only; null = leave untouched. */
+              public static Long forcedTime(Level level) {
+                  if (!Features.TOD.active() || !level.isClientSide()) return null;
+                  return Features.TOD.val == 2 ? 18000L : 6000L;
+              }
+
+              // ---------------------------------------------------------------- settings_bridge
+
+              private static int nearest(int v, int[] choices) {
+                  int best = choices[0];
+                  for (int c : choices) if (Math.abs(c - v) < Math.abs(best - v)) best = c;
+                  return best;
+              }
+
+              private static boolean handle(String k, String v) {
+                  int i;
+                  try {
+                      i = Integer.parseInt(v);
+                  } catch (NumberFormatException e) {
+                      i = Integer.MIN_VALUE;
+                  }
+                  switch (k) {
+                      case "ofTime":
+                          if (i < 0) return false;
+                          Features.TOD.on = i == 1 || i == 2;
+                          if (i == 1 || i == 2) Features.TOD.val = i;
+                          return true;
+                      case "ofTrees":
+                          if (i < 0) return false;
+                          Features.LEAVES.on = i != 0;
+                          if (i != 0) Features.LEAVES.val = i == 1 ? 0 : 1;
+                          Features.applyOne(Features.LEAVES);
+                          return true;
+                      case "ofAfLevel":
+                          if (i < 0) return false;
+                          Features.ANISO.on = i > 1;
+                          if (i > 1) Features.ANISO.val = nearest(i, Features.ANISO.choices);
+                          Features.applyOne(Features.ANISO);
+                          return true;
+                      case "ofMipmapType":
+                          if (i < 0) return false;
+                          Features.MIP.on = true;
+                          Features.MIP.val = Math.min(3, i);
+                          Features.applyOne(Features.MIP);
+                          return true;
+                      case "ofAutoSaveTicks":
+                          if (i < 0) return false;
+                          Features.AUTOSAVE.on = i > 0;
+                          if (i > 0) Features.AUTOSAVE.val = nearest(i, Features.AUTOSAVE.choices);
+                          return true;
+                      case "ofDynamicLights":
+                          if (i < 0) return false;
+                          Features.DYN.on = i != 3;
+                          return true;
+                      case "ofChatShadow":
+                          Features.CHAT.on = v.equalsIgnoreCase("false");
+                          return true;
+                      default:
+                          return false;
+                  }
+              }
+
+              /** One-shot import of optionsof.txt. Only our own settings and vanilla options are touched; Sodium's JSON is left alone. */
+              public static String importOptionsOf() {
+                  try {
+                      Path p = FabricLoader.getInstance().getGameDir().resolve("optionsof.txt");
+                      if (!Files.exists(p)) return "optionsof.txt not found";
+                      int n = 0;
+                      for (String line : Files.readAllLines(p)) {
+                          int c = line.indexOf(':');
+                          if (c <= 0) continue;
+                          if (handle(line.substring(0, c).trim(), line.substring(c + 1).trim())) n++;
+                      }
+                      if (Cfg.dir() != null) Files.writeString(Cfg.dir().resolve("bridge.done"), "1");
+                      Cfg.dirty = true;
+                      return n + " setting(s) imported";
+                  } catch (Throwable t) {
+                      return "failed: " + t;
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Perf.java"
+          package dev.requiem.core;
+
+          /**
+           * Automatic frame budget. Every 8th frame the cost of the guarded hooks is measured; a risky feature that exceeds
+           * the budget three sampled frames in a row switches itself off and logs the reason.
+           */
+          public final class Perf {
+              private Perf() {}
+
+              private static int frame;
+              private static boolean sampling;
+              public static volatile long frames;
+
+              /** Called once per frame from the frame limiter hook. */
+              public static void onFrame() {
+                  frames++;
+                  if (sampling) evaluate();
+                  frame++;
+                  sampling = (frame & 7) == 0;
+              }
+
+              public static long begin() {
+                  return sampling ? System.nanoTime() : 0L;
+              }
+
+              public static void end(Feature f, long t0) {
+                  if (t0 != 0L) f.accNanos += System.nanoTime() - t0;
+              }
+
+              private static void evaluate() {
+                  if (!Features.BUDGET.active()) {
+                      for (Feature f : Features.ALL) f.accNanos = 0;
+                      return;
+                  }
+                  double budgetMs = Features.BUDGET.val / 10.0;
+                  for (Feature f : Features.ALL) {
+                      if (f.accNanos == 0) continue;
+                      double ms = f.accNanos / 1_000_000.0;
+                      f.lastMs = ms;
+                      f.accNanos = 0;
+                      if (f.risky() && f.err == null && ms > budgetMs) {
+                          if (++f.strikes >= 3) f.disable(String.format("frame budget exceeded (%.2f ms > %.1f ms, 3 sampled frames in a row)", ms, budgetMs));
+                      } else {
+                          f.strikes = 0;
+                      }
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Power.java"
+          package dev.requiem.core;
+
+          import java.nio.file.Files;
+          import java.nio.file.NoSuchFileException;
+          import java.nio.file.Path;
+
+          import net.minecraft.client.Minecraft;
+          import org.lwjgl.glfw.GLFW;
+          import org.lwjgl.glfw.GLFWVidMode;
+
+          /**
+           * Block A (power and frames). The vanilla 26.x FramerateLimiter already sleeps with parkNanos, so this module
+           * only lowers the limit that is handed to it; it never replaces the limiter.
+           */
+          public final class Power {
+              private Power() {}
+
+              private static final Path BAT = Path.of("/sys/class/power_supply/battery");
+              private static final int[] THERMAL_STEPS = {0, 60, 45, 30, 20};
+
+              private static volatile int cap = 0;
+              private static long lastInput = System.currentTimeMillis();
+              private static double lastMx = -1, lastMy = -1;
+              private static volatile double tempC = Double.NaN;
+              private static volatile int battery = -1;
+              private static volatile boolean charging = true;
+              private static int thermalCap, batteryCap, refreshHz = 60;
+              private static long lastRefresh;
+              private static boolean lowAuto;
+
+              /** Hook for FramerateLimiter.limitDisplayFPS: called once per frame. */
+              public static int limitFrame(int in) {
+                  Perf.onFrame();
+                  return limit(in);
+              }
+
+              /** Hook for Minecraft.getFramerateLimit. */
+              public static int limit(int in) {
+                  int c = cap;
+                  if (c <= 0 || !Cfg.master) return in;
+                  if (in <= 0 || in >= 260) return c;
+                  return Math.min(in, c);
+              }
+
+              /** True while low_temp mode is in effect (manual, thermal or heap pressure). */
+              public static boolean lowTemp() {
+                  return Features.LOWTEMP.active() && (Cfg.lowTempForced || lowAuto || Memory.heapLow);
+              }
+
+              public static String capText() {
+                  return cap <= 0 ? "unlimited" : cap + " FPS";
+              }
+
+              public static String tempText() {
+                  return Double.isNaN(tempC) ? "n/a" : String.format(java.util.Locale.ROOT, "%.1f C", tempC);
+              }
+
+              public static String batteryText() {
+                  return battery < 0 ? "n/a" : battery + "%" + (charging ? " (charging)" : "");
+              }
+
+              private static boolean isChat(Object screen) {
+                  return screen != null && screen.getClass().getSimpleName().contains("Chat");
+              }
+
+              public static void tick(Minecraft mc) {
+                  long now = System.currentTimeMillis();
+
+                  if (Features.IDLE.active()) {
+                      try {
+                          double mx = mc.mouseHandler.xpos(), my = mc.mouseHandler.ypos();
+                          boolean input = mx != lastMx || my != lastMy
+                                  || mc.options.keyUp.isDown() || mc.options.keyDown.isDown()
+                                  || mc.options.keyLeft.isDown() || mc.options.keyRight.isDown()
+                                  || mc.options.keyJump.isDown() || mc.options.keyAttack.isDown() || mc.options.keyUse.isDown();
+                          if (input) lastInput = now;
+                          lastMx = mx;
+                          lastMy = my;
+                      } catch (Throwable t) {
+                          Features.IDLE.fail(t);
+                      }
+                  } else {
+                      lastInput = now;
+                  }
+
+                  if (Features.ticks % 600 == 1) sampleSysfs();
+
+                  int c = Integer.MAX_VALUE;
+                  if (Cfg.master) {
+                      if (Features.REFRESH.active()) {
+                          if (now - lastRefresh > 10_000) {
+                              lastRefresh = now;
+                              refreshHz = queryRefresh();
+                          }
+                          c = Math.min(c, Math.max(10, refreshHz * Features.REFRESH.val / 100));
+                      }
+                      Object screen = Reflect.currentScreen();
+                      boolean inLevel = mc.level != null;
+                      if (!inLevel && Features.MENU.active()) c = Math.min(c, Features.MENU.val);
+                      if (inLevel && screen != null) {
+                          boolean single = mc.getSingleplayerServer() != null;
+                          if (single && mc.isPaused() && Features.PAUSE.active()) c = Math.min(c, Features.PAUSE.val);
+                          else if (Features.SCREEN.active() && !isChat(screen)) c = Math.min(c, Features.SCREEN.val);
+                      }
+                      if (Features.IDLE.active() && now - lastInput > 30_000) c = Math.min(c, Features.IDLE.val);
+                      if (thermalCap > 0) c = Math.min(c, thermalCap);
+                      if (batteryCap > 0) c = Math.min(c, batteryCap);
+                  }
+                  cap = c == Integer.MAX_VALUE ? 0 : c;
+              }
+
+              private static int queryRefresh() {
+                  try {
+                      long m = GLFW.glfwGetPrimaryMonitor();
+                      if (m != 0L) {
+                          GLFWVidMode vm = GLFW.glfwGetVideoMode(m);
+                          if (vm != null && vm.refreshRate() >= 30) return vm.refreshRate();
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  return 60;
+              }
+
+              /** Reads Android sysfs every 30 s. SELinux denial or a missing node switches the dependent features off. */
+              private static void sampleSysfs() {
+                  if (Features.THERMAL.active() || Features.LOWTEMP.active()) {
+                      try {
+                          double t = Double.parseDouble(Files.readString(BAT.resolve("temp")).trim());
+                          tempC = Math.abs(t) > 200 ? t / 10.0 : t;
+                      } catch (NoSuchFileException e) {
+                          Features.THERMAL.disable("battery sysfs node not present (not an Android device?)");
+                      } catch (Throwable e) {
+                          Features.THERMAL.disable("cannot read battery temperature (SELinux or permissions): " + e);
+                      }
+                  }
+                  if (Features.BATTERY.active()) {
+                      try {
+                          battery = Integer.parseInt(Files.readString(BAT.resolve("capacity")).trim());
+                          String st = Files.readString(BAT.resolve("status")).trim().toLowerCase(java.util.Locale.ROOT);
+                          charging = st.contains("charging") || st.contains("full");
+                      } catch (NoSuchFileException e) {
+                          Features.BATTERY.disable("battery sysfs node not present (not an Android device?)");
+                      } catch (Throwable e) {
+                          Features.BATTERY.disable("cannot read battery state (SELinux or permissions): " + e);
+                      }
+                  }
+                  if (Features.THERMAL.active() && !Double.isNaN(tempC)) {
+                      int thr = Features.THERMAL.val;
+                      double t = tempC;
+                      int lvl = t >= thr + 9 ? 4 : t >= thr + 6 ? 3 : t >= thr + 3 ? 2 : t >= thr ? 1 : 0;
+                      thermalCap = THERMAL_STEPS[lvl];
+                      lowAuto = lvl >= 2;
+                  } else {
+                      thermalCap = 0;
+                      lowAuto = false;
+                  }
+                  batteryCap = Features.BATTERY.active() && battery >= 0 && battery <= Features.BATTERY.val && !charging ? 30 : 0;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/Reflect.java"
+          package dev.requiem.core;
+
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.Map;
+          import java.util.Optional;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          import net.minecraft.client.Minecraft;
+
+          /**
+           * Small cached reflection layer. Every Minecraft member whose name or signature I could not verify against
+           * 26.2 is accessed through here, so a rename degrades a feature instead of breaking the build or the game.
+           */
+          public final class Reflect {
+              private Reflect() {}
+
+              private static final ClassValue<Map<String, Optional<Field>>> FIELDS = new ClassValue<>() {
+                  @Override
+                  protected Map<String, Optional<Field>> computeValue(Class<?> type) {
+                      return new ConcurrentHashMap<>();
+                  }
+              };
+              private static final Map<String, Optional<Method>> METHODS = new ConcurrentHashMap<>();
+
+              public static Field field(Class<?> c, String name) {
+                  return FIELDS.get(c).computeIfAbsent(name, n -> {
+                      for (Class<?> x = c; x != null; x = x.getSuperclass()) {
+                          try {
+                              Field f = x.getDeclaredField(n);
+                              f.setAccessible(true);
+                              return Optional.of(f);
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                      return Optional.empty();
+                  }).orElse(null);
+              }
+
+              public static Object get(Object o, String name) {
+                  if (o == null) return null;
+                  try {
+                      Field f = field(o.getClass(), name);
+                      return f == null ? null : f.get(o);
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              public static double getDouble(Object o, String name, double def) {
+                  try {
+                      Field f = field(o.getClass(), name);
+                      return f == null ? def : f.getDouble(o);
+                  } catch (Throwable t) {
+                      return def;
+                  }
+              }
+
+              public static boolean set(Object o, String name, Object v) {
+                  if (o == null) return false;
+                  try {
+                      Field f = field(o.getClass(), name);
+                      if (f == null) return false;
+                      f.set(o, v);
+                      return true;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              public static Method method(Class<?> c, String name, int argc) {
+                  return METHODS.computeIfAbsent(c.getName() + "#" + name + "/" + argc, k -> {
+                      for (Method m : c.getMethods()) {
+                          if (m.getName().equals(name) && m.getParameterCount() == argc) {
+                              try {
+                                  m.setAccessible(true);
+                              } catch (Throwable ignored) {
+                              }
+                              return Optional.of(m);
+                          }
+                      }
+                      for (Class<?> x = c; x != null; x = x.getSuperclass()) {
+                          for (Method m : x.getDeclaredMethods()) {
+                              if (m.getName().equals(name) && m.getParameterCount() == argc) {
+                                  try {
+                                      m.setAccessible(true);
+                                      return Optional.of(m);
+                                  } catch (Throwable ignored) {
+                                  }
+                              }
+                          }
+                      }
+                      return Optional.empty();
+                  }).orElse(null);
+              }
+
+              /** Calls a method by name and argument count. Returns null if it does not exist or throws. */
+              public static Object call(Object o, String name, Object... args) {
+                  if (o == null) return null;
+                  try {
+                      Method m = method(o.getClass(), name, args.length);
+                      return m == null ? null : m.invoke(o, args);
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              public static Object callStatic(String className, String name) {
+                  try {
+                      Class<?> c = Class.forName(className, false, Reflect.class.getClassLoader());
+                      Method m = method(c, name, 0);
+                      return m == null ? null : m.invoke(null);
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              /** Current screen: 26.2 moved it to Minecraft.gui.screen(); older layouts used Minecraft.screen. */
+              public static Object currentScreen() {
+                  Minecraft mc = Minecraft.getInstance();
+                  try {
+                      Object gui = get(mc, "gui");
+                      if (gui != null) {
+                          Method m = method(gui.getClass(), "screen", 0);
+                          if (m != null) {
+                              Object s = m.invoke(gui);
+                              if (s != null) return s;
+                          }
+                      }
+                      return get(mc, "screen");
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              public static boolean setScreen(Object screen) {
+                  Minecraft mc = Minecraft.getInstance();
+                  try {
+                      Object gui = get(mc, "gui");
+                      if (gui != null) {
+                          Method m = method(gui.getClass(), "setScreen", 1);
+                          if (m != null) {
+                              m.invoke(gui, screen);
+                              return true;
+                          }
+                      }
+                      Method m2 = method(mc.getClass(), "setScreen", 1);
+                      if (m2 != null) {
+                          m2.invoke(mc, screen);
+                          return true;
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  return false;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/RequiemCommands.java"
+          package dev.requiem.core;
+
+          import java.util.Locale;
+
+          import com.mojang.brigadier.CommandDispatcher;
+          import com.mojang.brigadier.context.CommandContext;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+          import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.network.chat.Component;
+
+          /** /requiem status | stats | on | lowtemp | panic | restore | import */
+          public final class RequiemCommands {
+              private RequiemCommands() {}
+
+              public static void register(CommandDispatcher<FabricClientCommandSource> d) {
+                  d.register(ClientCommands.literal("requiem")
+                          .executes(RequiemCommands::status)
+                          .then(ClientCommands.literal("status").executes(RequiemCommands::status))
+                          .then(ClientCommands.literal("stats").executes(RequiemCommands::stats))
+                          .then(ClientCommands.literal("on").executes(c -> {
+                              Cfg.master = true;
+                              Cfg.restore();
+                              return send(c, Component.translatable("requiem.cmd.on"));
+                          }))
+                          .then(ClientCommands.literal("lowtemp").executes(c -> {
+                              Cfg.lowTempForced = !Cfg.lowTempForced;
+                              return send(c, Component.translatable(Cfg.lowTempForced ? "requiem.cmd.lowtemp.on" : "requiem.cmd.lowtemp.off"));
+                          }))
+                          .then(ClientCommands.literal("panic").executes(c -> {
+                              Cfg.panic();
+                              return send(c, Component.translatable("requiem.act.panic"));
+                          }))
+                          .then(ClientCommands.literal("restore").executes(c -> {
+                              Cfg.restore();
+                              return send(c, Component.translatable("requiem.act.restore"));
+                          }))
+                          .then(ClientCommands.literal("import").executes(c ->
+                                  send(c, Component.translatable("requiem.cmd.import", Optix.importOptionsOf())))));
+              }
+
+              private static int send(CommandContext<FabricClientCommandSource> c, Component m) {
+                  c.getSource().sendFeedback(m);
+                  return 1;
+              }
+
+              private static Component yn(boolean b) {
+                  return Component.translatable(b ? "requiem.info.yes" : "requiem.info.no");
+              }
+
+              private static int status(CommandContext<FabricClientCommandSource> c) {
+                  send(c, Component.translatable("requiem.cmd.status.head", yn(Cfg.master), Cfg.profile, yn(Cfg.panicked), yn(Cfg.safeMode)));
+                  send(c, Component.translatable("requiem.cmd.status.env", Optix.backend(),
+                          yn(FabricLoader.getInstance().isModLoaded("sodium")), Long.toString(Perf.frames)));
+                  int na = 0;
+                  boolean any = false;
+                  for (Feature f : Features.ALL) {
+                      if (f.na) {
+                          na++;
+                      } else if (f.err != null) {
+                          any = true;
+                          send(c, Component.translatable("requiem.cmd.status.err", f.id, f.err));
+                      }
+                  }
+                  if (!any) send(c, Component.translatable("requiem.cmd.status.ok"));
+                  return send(c, Component.translatable("requiem.cmd.status.na", Integer.toString(na)));
+              }
+
+              private static int stats(CommandContext<FabricClientCommandSource> c) {
+                  send(c, Component.translatable("requiem.cmd.stats.head", String.format(Locale.ROOT, "%.0f", Memory.usedPct()),
+                          Power.capText(), Power.tempText(), Power.batteryText()));
+                  for (Feature f : Features.ALL) {
+                      if (f.lastMs > 0 && f.err == null) {
+                          send(c, Component.translatable("requiem.cmd.stats.line", f.id, String.format(Locale.ROOT, "%.3f", f.lastMs)));
+                      }
+                  }
+                  return send(c, Component.translatable("requiem.cmd.stats.surface",
+                          Long.toString(SurfaceDepth.culled.get()), Long.toString(SurfaceDepth.tested.get())));
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/RequiemCore.java"
+          package dev.requiem.core;
+
+          import java.util.HashSet;
+          import java.util.Set;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+          import net.minecraft.client.Minecraft;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          /** RequiemCore entry point: wires events; every module is isolated so one failure cannot take the others down. */
+          public final class RequiemCore implements ClientModInitializer {
+              public static final Logger LOG = LoggerFactory.getLogger("RequiemCore");
+              private static final Set<String> BROKEN = new HashSet<>();
+
+              @Override
+              public void onInitializeClient() {
+                  Cfg.init();
+                  LogDedup.install();
+                  for (Feature f : Features.ALL) Features.applyOne(f);
+
+                  register("tick", () -> ClientTickEvents.END_CLIENT_TICK.register(RequiemCore::tick));
+                  register("stop", () -> ClientLifecycleEvents.CLIENT_STOPPING.register(c -> Cfg.shutdown()));
+                  register("disconnect", () -> ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> Memory.onDisconnect()));
+                  register("commands", () -> ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> RequiemCommands.register(dispatcher)));
+                  LOG.info("[RequiemCore] loaded (profile={}, safemode={})", Cfg.profile, Cfg.safeMode);
+              }
+
+              private static void register(String what, Runnable r) {
+                  try {
+                      r.run();
+                  } catch (Throwable t) {
+                      LOG.warn("[RequiemCore] could not register '{}': {}", what, t.toString());
+                  }
+              }
+
+              private static void guard(String module, Runnable r) {
+                  if (BROKEN.contains(module)) return;
+                  try {
+                      r.run();
+                  } catch (Throwable t) {
+                      BROKEN.add(module);
+                      LOG.warn("[RequiemCore] module '{}' crashed and was disabled: {}", module, t.toString());
+                  }
+              }
+
+              private static void tick(Minecraft mc) {
+                  Features.ticks++;
+                  guard("power", () -> Power.tick(mc));
+                  guard("memory", () -> Memory.tick(mc));
+                  guard("optix", () -> Optix.tick(mc));
+                  guard("surface", () -> SurfaceDepth.tick(mc));
+                  guard("config", Cfg::flush);
+              }
+
+              public static boolean isBroken(String module) {
+                  return BROKEN.contains(module);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/RequiemMixinPlugin.java"
+          package dev.requiem.core;
+
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import org.objectweb.asm.Opcodes;
+          import org.objectweb.asm.Type;
+          import org.objectweb.asm.tree.AbstractInsnNode;
+          import org.objectweb.asm.tree.ClassNode;
+          import org.objectweb.asm.tree.InsnList;
+          import org.objectweb.asm.tree.MethodInsnNode;
+          import org.objectweb.asm.tree.MethodNode;
+          import org.objectweb.asm.tree.VarInsnNode;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+          import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+          import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+
+          /**
+           * Safe mixin plugin: (1) skips the Sodium mixin when Sodium is absent, (2) performs the descriptor-agnostic bytecode
+           * instrumentation used by the entity LOD (RenderState architecture of 26.x).
+           */
+          public final class RequiemMixinPlugin implements IMixinConfigPlugin {
+              private static final Logger LOG = LoggerFactory.getLogger("RequiemCore/mixin");
+              private static final String GATE = "dev/requiem/core/hooks/LayerGate";
+              private static final Set<String> DONE = new HashSet<>();
+
+              @Override
+              public void onLoad(String mixinPackage) {
+              }
+
+              @Override
+              public String getRefMapperConfig() {
+                  return null;
+              }
+
+              @Override
+              public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+                  if (mixinClassName.endsWith("SodiumBlockRendererMixin")) {
+                      boolean sodium = FabricLoader.getInstance().isModLoaded("sodium");
+                      if (!sodium) LOG.info("Sodium not present: Surface Depth mixin skipped");
+                      return sodium;
+                  }
+                  return true;
+              }
+
+              @Override
+              public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {
+              }
+
+              @Override
+              public List<String> getMixins() {
+                  return null;
+              }
+
+              @Override
+              public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+              }
+
+              @Override
+              public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+                  try {
+                      if (mixinClassName.endsWith("LivingEntityGateMixin")) instrument(targetClass, "enter", true);
+                      else if (mixinClassName.endsWith("ItemFrameGateMixin")) instrument(targetClass, "itemFrame", false);
+                  } catch (Throwable t) {
+                      LOG.warn("Entity LOD instrumentation of {} failed, feature stays inactive: {}", targetClassName, t.toString());
+                  }
+              }
+
+              /** Inserts LayerGate.hook(this, firstArgument) at the start of every concrete submit(...) and exit() before RETURNs. */
+              private static void instrument(ClassNode cn, String hook, boolean exit) {
+                  if (!DONE.add(cn.name + "#" + hook)) return;
+                  int skip = Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_NATIVE;
+                  int patched = 0;
+                  for (MethodNode m : cn.methods) {
+                      if (!m.name.equals("submit") || (m.access & skip) != 0) continue;
+                      Type[] args = Type.getArgumentTypes(m.desc);
+                      if (args.length < 2 || args[0].getSort() != Type.OBJECT) continue;
+                      if (exit) {
+                          for (AbstractInsnNode n : m.instructions.toArray()) {
+                              if (n.getOpcode() == Opcodes.RETURN) {
+                                  m.instructions.insertBefore(n, new MethodInsnNode(Opcodes.INVOKESTATIC, GATE, "exit", "()V", false));
+                              }
+                          }
+                      }
+                      InsnList head = new InsnList();
+                      head.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                      head.add(new VarInsnNode(Opcodes.ALOAD, 1));
+                      head.add(new MethodInsnNode(Opcodes.INVOKESTATIC, GATE, hook, "(Ljava/lang/Object;Ljava/lang/Object;)V", false));
+                      m.instructions.insert(head);
+                      m.maxStack = Math.max(m.maxStack, 2);
+                      patched++;
+                  }
+                  LOG.info("Entity LOD: instrumented {} submit method(s) in {}", patched, cn.name);
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/SurfaceDepth.java"
+          package dev.requiem.core;
+
+          import java.util.Arrays;
+          import java.util.concurrent.ConcurrentLinkedQueue;
+          import java.util.concurrent.atomic.AtomicLong;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.world.level.BlockGetter;
+          import net.minecraft.world.level.block.state.BlockState;
+
+          /**
+           * Surface Depth: a block is not meshed when it is deeper than N layers (through occluding blocks, 6 directions)
+           * from any non-occluding neighbour. Nothing is removed from the world; only chunk geometry is skipped.
+           * The hook lives in the Sodium 26.2 BlockRenderer (see SodiumBlockRendererMixin) and runs on meshing worker threads.
+           */
+          public final class SurfaceDepth {
+              private SurfaceDepth() {}
+
+              /** 0 = off (Unlimited). */
+              public static volatile int limit = 0;
+              public static final AtomicLong tested = new AtomicLong();
+              public static final AtomicLong culled = new AtomicLong();
+
+              private static final int BUDGET = 3500;
+              private static final int[] DX = {1, -1, 0, 0, 0, 0};
+              private static final int[] DY = {0, 0, 1, -1, 0, 0};
+              private static final int[] DZ = {0, 0, 0, 0, 1, -1};
+              private static final ConcurrentLinkedQueue<Long> DIRTY = new ConcurrentLinkedQueue<>();
+              private static final ThreadLocal<Scratch> TL = ThreadLocal.withInitial(Scratch::new);
+              private static volatile boolean hookSeen, reloadPending;
+              private static int inLevelTicks;
+
+              private static final class Scratch {
+                  final int[] qx = new int[BUDGET + 8], qy = new int[BUDGET + 8], qz = new int[BUDGET + 8], qd = new int[BUDGET + 8];
+                  final long[] keys = new long[8192];
+                  final int[] stamp = new int[8192];
+                  int epoch = 1;
+                  final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+
+                  void nextEpoch() {
+                      if (++epoch == Integer.MAX_VALUE) {
+                          Arrays.fill(stamp, 0);
+                          epoch = 2;
+                      }
+                  }
+
+                  boolean add(long k) {
+                      int i = (int) (k ^ (k >>> 32) ^ (k >>> 13)) & 8191;
+                      while (stamp[i] == epoch) {
+                          if (keys[i] == k) return false;
+                          i = (i + 1) & 8191;
+                      }
+                      keys[i] = k;
+                      stamp[i] = epoch;
+                      return true;
+                  }
+              }
+
+              /** Sodium hook: true = skip this block's geometry. */
+              public static boolean shouldCull(BlockState st, BlockPos p) {
+                  int lim = limit;
+                  if (lim <= 0) return false;
+                  hookSeen = true;
+                  try {
+                      if (!st.canOcclude()) return false;
+                      BlockGetter lv = Minecraft.getInstance().level;
+                      if (lv == null) return false;
+                      tested.incrementAndGet();
+                      Scratch s = TL.get();
+                      s.nextEpoch();
+                      boolean visible = visible(lv, p.getX(), p.getY(), p.getZ(), lim, s);
+                      if (!visible) culled.incrementAndGet();
+                      return !visible;
+                  } catch (Throwable t) {
+                      Features.SURFACE.fail(t);
+                      limit = 0;
+                      return false;
+                  }
+              }
+
+              /** Breadth-first search through occluding blocks; true when an open surface is reachable within `lim` layers. */
+              private static boolean visible(BlockGetter lv, int x0, int y0, int z0, int lim, Scratch s) {
+                  int head = 0, tail = 1, looks = 0;
+                  s.qx[0] = x0;
+                  s.qy[0] = y0;
+                  s.qz[0] = z0;
+                  s.qd[0] = 0;
+                  s.add(BlockPos.asLong(x0, y0, z0));
+                  while (head < tail) {
+                      int x = s.qx[head], y = s.qy[head], z = s.qz[head], d = s.qd[head];
+                      head++;
+                      for (int i = 0; i < 6; i++) {
+                          int nx = x + DX[i], ny = y + DY[i], nz = z + DZ[i];
+                          if (++looks > BUDGET) return false;
+                          BlockState bs = lv.getBlockState(s.pos.set(nx, ny, nz));
+                          if (!bs.canOcclude()) return true;
+                          if (d + 2 <= lim && tail < s.qx.length && s.add(BlockPos.asLong(nx, ny, nz))) {
+                              s.qx[tail] = nx;
+                              s.qy[tail] = ny;
+                              s.qz[tail] = nz;
+                              s.qd[tail] = d + 1;
+                              tail++;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              public static void apply(Feature f) {
+                  if (f != Features.SURFACE) return;
+                  int nl = f.active() ? f.val : 0;
+                  if (nl != limit) {
+                      limit = nl;
+                      reloadPending = true;
+                  }
+              }
+
+              /** Called from the block-update hook (main thread). */
+              public static void onBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState) {
+                  if (limit <= 0) return;
+                  try {
+                      if (oldState.canOcclude() == newState.canOcclude()) return;
+                      if (DIRTY.size() < 4096) DIRTY.add(pos.asLong());
+                  } catch (Throwable t) {
+                      Features.SURFACE.fail(t);
+                  }
+              }
+
+              private static void reload(Minecraft mc) {
+                  if (mc.levelRenderer != null && mc.level != null) mc.levelRenderer.allChanged();
+              }
+
+              public static void tick(Minecraft mc) {
+                  if (limit > 0 && !FabricLoader.getInstance().isModLoaded("sodium")) {
+                      Features.SURFACE.disable("Sodium not installed: the vanilla chunk compiler hook is not verified for 26.2 (Surface Depth needs Sodium 0.9.x)");
+                      apply(Features.SURFACE);
+                  }
+                  inLevelTicks = mc.level != null ? inLevelTicks + 1 : 0;
+                  if (limit > 0 && inLevelTicks == 400 && !hookSeen) {
+                      Features.SURFACE.disable("Sodium BlockRenderer.renderModel hook never fired (Sodium signature changed?)");
+                      apply(Features.SURFACE);
+                  }
+                  if (reloadPending) {
+                      reloadPending = false;
+                      reload(mc);
+                  }
+                  if (limit > 0 && !DIRTY.isEmpty() && mc.levelRenderer != null) {
+                      if (DIRTY.size() > 48 || Reflect.method(mc.levelRenderer.getClass(), "setBlocksDirty", 6) == null) {
+                          DIRTY.clear();
+                          reload(mc);
+                      } else {
+                          int r = Math.min(limit, 16);
+                          Long l;
+                          while ((l = DIRTY.poll()) != null) {
+                              int x = BlockPos.getX(l), y = BlockPos.getY(l), z = BlockPos.getZ(l);
+                              Reflect.call(mc.levelRenderer, "setBlocksDirty", x - r, y - r, z - r, x + r, y + r, z + r);
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/ui"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/ui/ModMenuIntegration.java"
+          package dev.requiem.core.ui;
+
+          import com.terraformersmc.modmenu.api.ConfigScreenFactory;
+          import com.terraformersmc.modmenu.api.ModMenuApi;
+
+          /** ModMenu entry point: opens the native settings screen (no Cloth Config). */
+          public final class ModMenuIntegration implements ModMenuApi {
+              @Override
+              public ConfigScreenFactory<?> getModConfigScreenFactory() {
+                  return RequiemScreen::new;
+              }
+          }
+          EOF
+          mkdir -p "src/main/java/dev/requiem/core/ui"
+          cat << 'EOF' > "src/main/java/dev/requiem/core/ui/RequiemScreen.java"
+          package dev.requiem.core.ui;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.function.IntConsumer;
+          import java.util.function.Supplier;
+
+          import dev.requiem.core.Cfg;
+          import dev.requiem.core.Feature;
+          import dev.requiem.core.Features;
+          import dev.requiem.core.Memory;
+          import dev.requiem.core.Optix;
+          import dev.requiem.core.Power;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.gui.GuiGraphicsExtractor;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.Tooltip;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.locale.Language;
+          import net.minecraft.network.chat.Component;
+
+          import dev.requiem.core.Reflect;
+
+          /**
+           * Single settings screen on the native Screen API (26.x: GuiGraphicsExtractor / extractRenderState).
+           * Tabs, paging, toggle + value-cycle buttons and tooltips; no third-party config library.
+           */
+          public class RequiemScreen extends Screen {
+              private static final String[] TABS = {"emergency", "profiles", "power", "gui", "render", "entity",
+                      "blockentity", "particles", "sound", "memory", "optix", "surface"};
+
+              private final Screen parent;
+              private int tab = 0, page = 0;
+              private String pageInfo = "";
+              private final List<Object[]> labels = new ArrayList<>();
+              private final List<IntConsumer> rows = new ArrayList<>();
+
+              public RequiemScreen(Screen parent) {
+                  super(Component.translatable("requiem.title"));
+                  this.parent = parent;
+              }
+
+              private static String tr(String key, Object... args) {
+                  return Component.translatable(key, args).getString();
+              }
+
+              @Override
+              protected void init() {
+                  build();
+              }
+
+              private void build() {
+                  labels.clear();
+                  rows.clear();
+
+                  int tw = Math.max(40, (this.width - 16) / 6);
+                  for (int i = 0; i < TABS.length; i++) {
+                      final int idx = i;
+                      Button b = Button.builder(Component.translatable("requiem.tab." + TABS[i]), btn -> {
+                          tab = idx;
+                          page = 0;
+                          this.rebuildWidgets();
+                      }).bounds(8 + (i % 6) * tw, 20 + (i / 6) * 22, tw - 2, 20).build();
+                      b.active = idx != tab;
+                      this.addRenderableWidget(b);
+                  }
+
+                  collect(TABS[tab]);
+
+                  int top = 68, rowH = 22;
+                  int perPage = Math.max(1, (this.height - top - 34) / rowH);
+                  int pages = Math.max(1, (rows.size() + perPage - 1) / perPage);
+                  page = Math.max(0, Math.min(page, pages - 1));
+                  int from = page * perPage, to = Math.min(rows.size(), from + perPage);
+                  for (int i = from; i < to; i++) rows.get(i).accept(top + (i - from) * rowH);
+
+                  int by = this.height - 26;
+                  this.addRenderableWidget(Button.builder(Component.literal("<"), b -> {
+                      if (page > 0) {
+                          page--;
+                          this.rebuildWidgets();
+                      }
+                  }).bounds(8, by, 40, 20).build());
+                  this.addRenderableWidget(Button.builder(Component.literal(">"), b -> {
+                      if (page < pages - 1) {
+                          page++;
+                          this.rebuildWidgets();
+                      }
+                  }).bounds(52, by, 40, 20).build());
+                  this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), b -> this.onClose())
+                          .bounds(this.width - 108, by, 100, 20).build());
+                  pageInfo = (page + 1) + " / " + pages;
+              }
+
+              // ------------------------------------------------------------------ rows
+
+              private void collect(String cat) {
+                  switch (cat) {
+                      case "emergency" -> {
+                          addInfo(tr("requiem.info.profile", tr("requiem.profile." + Cfg.profile)));
+                          addAction("requiem.act.master", () -> Cfg.master ? tr("requiem.on") : tr("requiem.off"),
+                                  () -> Cfg.master = !Cfg.master, "requiem.act.master.tip");
+                          addAction("requiem.act.panic", () -> Cfg.panicked ? "ACTIVE" : "PANIC", Cfg::panic, "requiem.act.panic.tip");
+                          addAction("requiem.act.restore", () -> "OK", Cfg::restore, "requiem.act.restore.tip");
+                          addAction("requiem.act.lowtemp", () -> Cfg.lowTempForced ? tr("requiem.on") : tr("requiem.off"),
+                                  () -> Cfg.lowTempForced = !Cfg.lowTempForced, "requiem.act.lowtemp.tip");
+                          for (Feature f : Features.ALL) if (f.cat.equals("emergency")) addFeature(f);
+                          addInfo(tr("requiem.info.safemode", Cfg.safeMode ? tr("requiem.info.yes") : tr("requiem.info.no")));
+                          addInfo(tr("requiem.info.backend", Optix.backend()));
+                          addInfo(tr("requiem.info.sodium", FabricLoader.getInstance().isModLoaded("sodium") ? tr("requiem.info.yes") : tr("requiem.info.no")));
+                          addInfo(tr("requiem.info.heap", String.format(Locale.ROOT, "%.0f", Memory.usedPct())));
+                          addInfo(tr("requiem.info.cap", Power.capText()));
+                      }
+                      case "profiles" -> {
+                          addInfo(tr("requiem.info.profile", tr("requiem.profile." + Cfg.profile)));
+                          for (String p : new String[] {"quality", "balance", "max", "custom"}) {
+                              addAction("requiem.profile." + p, () -> Cfg.profile.equals(p) ? "[x]" : "[ ]",
+                                      () -> Cfg.applyProfile(p), "requiem.profile." + p + ".tip");
+                          }
+                      }
+                      case "optix" -> {
+                          for (Feature f : Features.ALL) if (f.cat.equals("optix")) addFeature(f);
+                          addAction("requiem.act.import", () -> "OK", Optix::importOptionsOf, "requiem.act.import.tip");
+                      }
+                      case "surface" -> {
+                          addInfo(tr("requiem.info.surface"));
+                          for (Feature f : Features.ALL) if (f.cat.equals("surface")) addFeature(f);
+                      }
+                      default -> {
+                          for (Feature f : Features.ALL) if (f.cat.equals(cat)) addFeature(f);
+                      }
+                  }
+              }
+
+              private void addInfo(String text) {
+                  rows.add(y -> labels.add(new Object[] {12, y + 6, text}));
+              }
+
+              private void addAction(String labelKey, Supplier<String> state, Runnable action, String tipKey) {
+                  rows.add(y -> {
+                      labels.add(new Object[] {12, y + 6, this.font.plainSubstrByWidth(tr(labelKey), Math.max(40, this.width - 12 - 190))});
+                      this.addRenderableWidget(Button.builder(Component.literal(state.get()), b -> {
+                          action.run();
+                          Cfg.dirty = true;
+                          this.rebuildWidgets();
+                      }).bounds(this.width - 176, y, 160, 20).tooltip(Tooltip.create(Component.translatable(tipKey))).build());
+                  });
+              }
+
+              private void addFeature(Feature f) {
+                  rows.add(y -> {
+                      labels.add(new Object[] {12, y + 6, this.font.plainSubstrByWidth(tr("requiem.feature." + f.id), Math.max(40, this.width - 12 - 190))});
+                      Tooltip tip = Tooltip.create(Component.literal(tipText(f)));
+                      if (f.na) {
+                          Button b = Button.builder(Component.translatable("requiem.na"), x -> { })
+                                  .bounds(this.width - 176, y, 160, 20).tooltip(tip).build();
+                          b.active = false;
+                          this.addRenderableWidget(b);
+                          return;
+                      }
+                      String st = f.err != null ? "ERR" : f.on ? tr("requiem.on") : tr("requiem.off");
+                      this.addRenderableWidget(Button.builder(Component.literal("[" + st + "]"), b -> {
+                          if (f.err != null) {
+                              f.err = null;
+                              f.strikes = 0;
+                              f.on = true;
+                          } else {
+                              f.on = !f.on;
+                          }
+                          Features.changed(f);
+                          this.rebuildWidgets();
+                      }).bounds(this.width - 176, y, f.hasValue() ? 52 : 160, 20).tooltip(tip).build());
+                      if (f.hasValue()) {
+                          this.addRenderableWidget(Button.builder(Component.literal(valueText(f)), b -> {
+                              cycle(f);
+                              Features.changed(f);
+                              this.rebuildWidgets();
+                          }).bounds(this.width - 120, y, 104, 20).tooltip(tip).build());
+                      }
+                  });
+              }
+
+              private static String tipText(Feature f) {
+                  StringBuilder sb = new StringBuilder(tr("requiem.feature." + f.id)).append('\n').append(tr("requiem.feature." + f.id + ".tip")).append('\n');
+                  if (f.na) {
+                      sb.append('\n').append(tr("requiem.feature." + f.id + ".na"));
+                  } else {
+                      sb.append('\n').append(tr("requiem.risk." + f.risk)).append('\n').append(tr("requiem.status." + f.status));
+                      if (f.err != null) sb.append("\n! ").append(tr("requiem.err")).append(": ").append(f.err).append('\n').append(tr("requiem.err.click"));
+                  }
+                  return sb.toString();
+              }
+
+              private static String valueText(Feature f) {
+                  if (f == Features.SURFACE && !f.on) return tr("requiem.value.surface_depth.off");
+                  String k = "requiem.value." + f.id + "." + f.val;
+                  if (Language.getInstance().has(k)) return tr(k);
+                  return f.val + tr("requiem.unit." + f.unit);
+              }
+
+              private static void cycle(Feature f) {
+                  if (f.choices != null) {
+                      int i = 0;
+                      for (int k = 0; k < f.choices.length; k++) if (f.choices[k] == f.val) i = k;
+                      if (f == Features.SURFACE) {
+                          // ... 3 -> 4 -> 5 -> 8 -> 16 -> Unlimited (off) -> 1 ...
+                          if (!f.on) {
+                              f.on = true;
+                              f.val = f.choices[0];
+                          } else if (i == f.choices.length - 1) {
+                              f.on = false;
+                              f.val = f.choices[0];
+                          } else {
+                              f.val = f.choices[i + 1];
+                          }
+                          return;
+                      }
+                      f.val = f.choices[(i + 1) % f.choices.length];
+                  } else {
+                      int v = f.val + Math.max(1, f.step);
+                      f.val = v > f.max ? f.min : v;
+                  }
+              }
+
+              // ------------------------------------------------------------------ rendering / closing
+
+              @Override
+              public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+                  super.extractRenderState(graphics, mouseX, mouseY, delta);
+                  String title = this.title.getString();
+                  graphics.text(this.font, title, (this.width - this.font.width(title)) / 2, 6, 0xFFFFFFFF, true);
+                  for (Object[] l : labels) graphics.text(this.font, (String) l[2], (Integer) l[0], (Integer) l[1], 0xFFE0E0E0, true);
+                  graphics.text(this.font, pageInfo, 100, this.height - 20, 0xFFAAAAAA, true);
+              }
+
+              @Override
+              public void onClose() {
+                  Cfg.save();
+                  if (!Reflect.setScreen(parent)) super.onClose();
+              }
+          }
+          EOF
+          mkdir -p "src/main/resources/assets/requiemcore/lang"
+          cat << 'EOF' > "src/main/resources/assets/requiemcore/lang/en_us.json"
+          {
+            "requiem.title": "RequiemCore — optimizer 26.2",
+            "requiem.on": "ON",
+            "requiem.off": "OFF",
+            "requiem.unit.none": "",
+            "requiem.unit.blocks": " bl.",
+            "requiem.unit.fps": " FPS",
+            "requiem.unit.pct": "%",
+            "requiem.unit.ms": " ms",
+            "requiem.unit.ticks": " ticks",
+            "requiem.unit.s": " s",
+            "requiem.unit.c": " °C",
+            "requiem.unit.lvl": " lvl",
+            "requiem.unit.dms": "×0.1 ms",
+            "requiem.value.time_of_day.1": "Day",
+            "requiem.value.time_of_day.2": "Night",
+            "requiem.value.leaves_quality.0": "Fast (opaque)",
+            "requiem.value.leaves_quality.1": "Fancy (cutout)",
+            "requiem.value.surface_depth.off": "Unlimited (off)",
+            "requiem.value.surface_depth.1": "1 layer",
+            "requiem.value.surface_depth.2": "2 layers",
+            "requiem.value.surface_depth.3": "3 layers",
+            "requiem.value.surface_depth.4": "4 layers",
+            "requiem.value.surface_depth.5": "5 layers",
+            "requiem.value.surface_depth.8": "8 layers",
+            "requiem.value.surface_depth.16": "16 layers",
+            "requiem.risk.SAFE": "Safe",
+            "requiem.risk.MID": "Medium risk (MID)",
+            "requiem.risk.EXP": "Experimental (EXP)",
+            "requiem.status.ver": "Hook verified against 26.2 sources",
+            "requiem.status.unv": "Hook not verified against 26.2 — self-disables on mismatch",
+            "requiem.status.na": "Unavailable in 26.2",
+            "requiem.err": "Self-disabled",
+            "requiem.err.click": "Click to enable again",
+            "requiem.na": "N/A",
+            "requiem.act.master": "Global switch",
+            "requiem.act.master.tip": "Turns the whole mod off or on.",
+            "requiem.act.panic": "PANIC: disable EXP+MID",
+            "requiem.act.panic.tip": "Instantly disables every EXP and MID feature. Safe ones stay on.",
+            "requiem.act.restore": "Restore",
+            "requiem.act.restore.tip": "Restores features after PANIC / safemode and clears self-disables.",
+            "requiem.act.lowtemp": "Manual low_temp mode",
+            "requiem.act.lowtemp.tip": "Forces all LOD distances of this mod down.",
+            "requiem.act.import": "Import optionsof.txt",
+            "requiem.act.import.tip": "Reads optionsof.txt from the game folder and applies the supported settings.",
+            "requiem.profile.quality": "Quality",
+            "requiem.profile.balance": "Balanced",
+            "requiem.profile.max": "Max FPS",
+            "requiem.profile.custom": "Custom",
+            "requiem.profile.quality.tip": "Only safe features, gentle distances.",
+            "requiem.profile.balance.tip": "Recommended: safe + medium features.",
+            "requiem.profile.max.tip": "Enables everything available with aggressive distances.",
+            "requiem.profile.custom.tip": "Switches on automatically after a manual edit.",
+            "requiem.info.profile": "Profile: %s",
+            "requiem.info.safemode": "Safemode: %s",
+            "requiem.info.backend": "Graphics backend: %s",
+            "requiem.info.sodium": "Sodium: %s",
+            "requiem.info.heap": "Heap: %s%%",
+            "requiem.info.cap": "Current mod FPS cap: %s",
+            "requiem.info.yes": "yes",
+            "requiem.info.no": "no",
+            "requiem.info.surface": "Surface Depth works through Sodium 0.9.x only (vanilla hook unverified).",
+            "requiem.cmd.on": "Requiem: mod enabled, PANIC cleared.",
+            "requiem.cmd.lowtemp.on": "Requiem: low_temp ON",
+            "requiem.cmd.lowtemp.off": "Requiem: low_temp OFF",
+            "requiem.cmd.import": "optionsof.txt import: %s",
+            "requiem.cmd.status.head": "Requiem | enabled: %s | profile: %s | PANIC: %s | safemode: %s",
+            "requiem.cmd.status.env": "Backend: %s | Sodium: %s | frames sampled: %s",
+            "requiem.cmd.status.err": "  ✖ %s: %s",
+            "requiem.cmd.status.na": "Unavailable in 26.2: %s features (reasons are in the settings screen).",
+            "requiem.cmd.status.ok": "No self-disabled features.",
+            "requiem.cmd.stats.head": "Heap: %s%% | mod FPS cap: %s | temperature: %s | battery: %s",
+            "requiem.cmd.stats.line": "  %s: %s ms/frame",
+            "requiem.cmd.stats.surface": "SurfaceDepth: culled %s of %s tested blocks",
+            "modmenu.descriptionTranslation.requiemcore": "All-in-one client optimizer: Surface Depth, RequiemOptix and RequiemBoost.",
+            "requiem.tab.emergency": "Emergency",
+            "requiem.tab.profiles": "Profiles",
+            "requiem.tab.power": "Power",
+            "requiem.tab.gui": "GUI",
+            "requiem.tab.render": "Render",
+            "requiem.tab.entity": "Entities",
+            "requiem.tab.blockentity": "Block entities",
+            "requiem.tab.particles": "Particles",
+            "requiem.tab.sound": "Sound",
+            "requiem.tab.memory": "Memory",
+            "requiem.tab.optix": "OptiX",
+            "requiem.tab.surface": "SurfaceDepth",
+            "requiem.feature.frame_budget": "Frame budget",
+            "requiem.feature.frame_budget.tip": "Max time per frame for EXP/MID hooks (×0.1 ms). Sampled every 8th frame; 3 overruns in a row self-disable the feature.",
+            "requiem.feature.frame_pacer_sleep": "Precise frame sleep (parkNanos)",
+            "requiem.feature.frame_pacer_sleep.tip": "Unavailable: vanilla 26.x already does this.",
+            "requiem.feature.frame_pacer_sleep.na": "Vanilla 26.x FramerateLimiter already uses LockSupport.parkNanos + Thread.onSpinWait with overshoot compensation; a duplicate would fight it.",
+            "requiem.feature.refresh_rate_cap": "FPS cap from refresh rate",
+            "requiem.feature.refresh_rate_cap.tip": "Caps FPS to N% of the monitor refresh rate (GLFW).",
+            "requiem.feature.screen_fps_cap": "FPS cap in containers",
+            "requiem.feature.screen_fps_cap.tip": "FPS cap in inventories/chests (chat excluded).",
+            "requiem.feature.pause_fps_cap": "FPS cap on pause",
+            "requiem.feature.pause_fps_cap.tip": "FPS cap while paused in singleplayer.",
+            "requiem.feature.menu_fps_cap": "FPS cap in main menu",
+            "requiem.feature.menu_fps_cap.tip": "FPS cap in the main menu with no world.",
+            "requiem.feature.idle_fps_cap": "Idle FPS cap",
+            "requiem.feature.idle_fps_cap.tip": "After 30 s without input FPS drops to the limit; returns instantly on input.",
+            "requiem.feature.thermal_governor": "Thermal governor",
+            "requiem.feature.thermal_governor.tip": "Reads battery temperature from Android sysfs every 30 s and steps the FPS cap down (threshold N °C). Self-disables if SELinux blocks it.",
+            "requiem.feature.battery_saver_cap": "Battery saver cap",
+            "requiem.feature.battery_saver_cap.tip": "30 FPS cap when charge ≤ N% and not charging.",
+            "requiem.feature.low_temp_mode": "low_temp mode",
+            "requiem.feature.low_temp_mode.tip": "Scales all LOD distances of this mod to N% on overheating, low heap or by command.",
+            "requiem.feature.gui_status_batch": "Status bar batching",
+            "requiem.feature.gui_status_batch.tip": "Unavailable: vanilla 26.x already batches this.",
+            "requiem.feature.gui_status_batch.na": "GuiGraphicsExtractor only extracts elements into a GuiRenderState and the vanilla pipeline batches sprites per atlas; extra batching gives no gain.",
+            "requiem.feature.gui_mount_health_batch": "Mount health batching",
+            "requiem.feature.gui_mount_health_batch.tip": "Unavailable: vanilla 26.x already batches this.",
+            "requiem.feature.gui_mount_health_batch.na": "Same: GuiRenderState groups sprites automatically.",
+            "requiem.feature.gui_bossbar_batch": "Boss bar batching",
+            "requiem.feature.gui_bossbar_batch.tip": "Unavailable: vanilla 26.x already batches this.",
+            "requiem.feature.gui_bossbar_batch.na": "Same: GuiRenderState groups sprites automatically.",
+            "requiem.feature.tooltip_cache": "Tooltip cache",
+            "requiem.feature.tooltip_cache.tip": "Caches item tooltip lines for N ms. Mods get a copy of the list.",
+            "requiem.feature.debug_hud_cache": "F3 line cache",
+            "requiem.feature.debug_hud_cache.tip": "Unavailable: 26.x debug screen works differently.",
+            "requiem.feature.debug_hud_cache.na": "The 26.x debug overlay is built from separate DebugScreenEntry objects with their own refresh logic; there is no single line list to cache.",
+            "requiem.feature.lightmap_tick_divider": "Lightmap every N ticks",
+            "requiem.feature.lightmap_tick_divider.tip": "Updates the lightmap flicker once per N ticks.",
+            "requiem.feature.animation_tick_divider": "Texture animation every N ticks",
+            "requiem.feature.animation_tick_divider.tip": "Updates animated atlas textures once per N ticks.",
+            "requiem.feature.particles_empty_skip": "Skip empty particle pass",
+            "requiem.feature.particles_empty_skip.tip": "Unavailable: particles are extracted differently in 26.x.",
+            "requiem.feature.particles_empty_skip.na": "Particles are extracted via ParticleGroup in 26.x and empty groups are not drawn; no stable particle-count hook without guessing signatures.",
+            "requiem.feature.end_portal_layers": "End portal layers",
+            "requiem.feature.end_portal_layers.tip": "Unavailable: the shader computes layers, not the CPU.",
+            "requiem.feature.end_portal_layers.na": "In 26.x the end portal is a single RenderPipeline pass; the layer count lives in the shader and cannot be changed from the CPU.",
+            "requiem.feature.lazy_search_index": "Lazy search indexes",
+            "requiem.feature.lazy_search_index.tip": "Unavailable: vanilla builds them in the background.",
+            "requiem.feature.lazy_search_index.na": "SessionSearchTrees already builds the search trees asynchronously in 26.x; lazy building would only add a hitch on first search.",
+            "requiem.feature.entity_lod_master": "Entity LOD (master)",
+            "requiem.feature.entity_lod_master.tip": "Master switch for all entity LODs. The frame budget disables it as a whole.",
+            "requiem.feature.entity_label_lod": "Mob label LOD",
+            "requiem.feature.entity_label_lod.tip": "Hides mob name tags beyond N blocks (players and armor stands untouched).",
+            "requiem.feature.armor_layer_lod": "Armor LOD",
+            "requiem.feature.armor_layer_lod.tip": "Skips the armor layer beyond N blocks.",
+            "requiem.feature.elytra_layer_lod": "Elytra LOD",
+            "requiem.feature.elytra_layer_lod.tip": "Skips the elytra layer beyond N blocks.",
+            "requiem.feature.cape_layer_lod": "Cape LOD",
+            "requiem.feature.cape_layer_lod.tip": "Skips capes beyond N blocks.",
+            "requiem.feature.held_item_lod": "Held item LOD",
+            "requiem.feature.held_item_lod.tip": "Skips held items beyond N blocks.",
+            "requiem.feature.head_layer_lod": "Head layer LOD",
+            "requiem.feature.head_layer_lod.tip": "Skips heads, pumpkins and blocks on the head beyond N blocks.",
+            "requiem.feature.stuck_objects_lod": "Stuck objects LOD",
+            "requiem.feature.stuck_objects_lod.tip": "Skips arrows and stingers stuck in bodies beyond N blocks.",
+            "requiem.feature.fire_overlay_lod": "Fire overlay LOD",
+            "requiem.feature.fire_overlay_lod.tip": "Skips the fire overlay beyond N blocks.",
+            "requiem.feature.shoulder_parrot_lod": "Shoulder parrot LOD",
+            "requiem.feature.shoulder_parrot_lod.tip": "Skips shoulder parrots beyond N blocks.",
+            "requiem.feature.slime_overlay_lod": "Slime overlay LOD",
+            "requiem.feature.slime_overlay_lod.tip": "Skips the slime outer shell beyond N blocks.",
+            "requiem.feature.eyes_layer_lod": "Glowing eyes LOD",
+            "requiem.feature.eyes_layer_lod.tip": "Skips glowing eyes of spiders, endermen and phantoms beyond N blocks.",
+            "requiem.feature.player_outer_layer_lod": "Skin outer layer LOD",
+            "requiem.feature.player_outer_layer_lod.tip": "Hides the outer skin layer of other players beyond N blocks.",
+            "requiem.feature.fishing_line_lod": "Fishing line LOD",
+            "requiem.feature.fishing_line_lod.tip": "Skips other players' bobbers and lines beyond N blocks.",
+            "requiem.feature.leash_lod": "Leash LOD",
+            "requiem.feature.leash_lod.tip": "Skips leashes beyond N blocks.",
+            "requiem.feature.block_decor_lod": "Block decor LOD",
+            "requiem.feature.block_decor_lod.tip": "Enderman block, mooshroom mushrooms, snow golem pumpkin, iron golem flower are skipped beyond N blocks.",
+            "requiem.feature.be_behind_camera_cull": "Behind-camera cull",
+            "requiem.feature.be_behind_camera_cull.tip": "Skips block entities behind the camera beyond N blocks (beacons, end gateways, structure blocks excluded).",
+            "requiem.feature.enchant_book_lod": "Enchant book LOD",
+            "requiem.feature.enchant_book_lod.tip": "Skips the enchanting table book beyond N blocks.",
+            "requiem.feature.lectern_book_lod": "Lectern book LOD",
+            "requiem.feature.lectern_book_lod.tip": "Skips the lectern book beyond N blocks.",
+            "requiem.feature.campfire_items_lod": "Campfire items LOD",
+            "requiem.feature.campfire_items_lod.tip": "Skips food on campfires beyond N blocks.",
+            "requiem.feature.item_frame_map_lod": "Item frame map LOD",
+            "requiem.feature.item_frame_map_lod.tip": "Skips maps in item frames beyond N blocks (frame stays).",
+            "requiem.feature.particle_offscreen_cull": "Particle off-screen cull",
+            "requiem.feature.particle_offscreen_cull.tip": "Unavailable: no stable hook in 26.x.",
+            "requiem.feature.particle_offscreen_cull.na": "Particle geometry is extracted in batches by ParticleGroup in 26.x, not per particle; there is no safe per-particle hook without unverified signatures.",
+            "requiem.feature.particle_collision_lod": "Particle collision LOD",
+            "requiem.feature.particle_collision_lod.tip": "Disables particle-block collisions beyond N blocks.",
+            "requiem.feature.display_tick_divider": "Block effects every N ticks",
+            "requiem.feature.display_tick_divider.tip": "Random client block effects (torches, lava…) once per N ticks.",
+            "requiem.feature.rain_splash_divider": "Rain splashes every N ticks",
+            "requiem.feature.rain_splash_divider.tip": "Rain splashes and sound once per N ticks.",
+            "requiem.feature.campfire_smoke_lifetime": "Campfire smoke lifetime",
+            "requiem.feature.campfire_smoke_lifetime.tip": "Shortens cozy campfire smoke lifetime to N% (signal smoke untouched).",
+            "requiem.feature.client_cramming_skip": "Client cramming skip",
+            "requiem.feature.client_cramming_skip.tip": "Skips client-side mob cramming beyond N blocks from the player.",
+            "requiem.feature.sound_listener_throttle": "Sound listener throttle",
+            "requiem.feature.sound_listener_throttle.tip": "Updates the listener position at most once per N ms.",
+            "requiem.feature.inaudible_sound_cull": "Inaudible sound cull",
+            "requiem.feature.inaudible_sound_cull.tip": "Does not create an OpenAL source when the sound is farther than N% of its attenuation distance.",
+            "requiem.feature.gc_on_load": "GC on loading screen",
+            "requiem.feature.gc_on_load.tip": "One GC call on loading/exit screens when heap is above N% (at most once per 90 s).",
+            "requiem.feature.heap_pressure_guard": "Heap pressure guard",
+            "requiem.feature.heap_pressure_guard.tip": "3 consecutive readings above N% → clear mod caches and enable low_temp.",
+            "requiem.feature.skin_texture_cleanup": "Skin cleanup",
+            "requiem.feature.skin_texture_cleanup.tip": "Clears other players' skin caches after leaving a server.",
+            "requiem.feature.log_dedup": "Log dedup",
+            "requiem.feature.log_dedup.tip": "Suppresses identical log lines (no throwable) within an N-second window.",
+            "requiem.feature.time_of_day": "Day / night only",
+            "requiem.feature.time_of_day.tip": "The client always sees day or night (server and spawning untouched).",
+            "requiem.feature.leaves_quality": "Leaves quality",
+            "requiem.feature.leaves_quality.tip": "Fast (opaque) or fancy (cutout) independent of overall graphics, with chunk reload.",
+            "requiem.feature.mipmap_type": "Mipmap (0..3)",
+            "requiem.feature.mipmap_type.tip": "Block atlas mipmap level through the vanilla option (direct GL is not allowed in 26.x).",
+            "requiem.feature.anisotropic": "Anisotropic filtering",
+            "requiem.feature.anisotropic.tip": "Anisotropy through the vanilla option when it exists in this build; otherwise the feature reports why and disables itself.",
+            "requiem.feature.autosave_ticks": "Autosave interval",
+            "requiem.feature.autosave_ticks.tip": "Integrated server autosave interval (ticks).",
+            "requiem.feature.dynamic_lights": "Dynamic lights",
+            "requiem.feature.dynamic_lights.tip": "Light only on entity models (torch, held/dropped item, first-person hand); terrain is not lit. Value is the max level.",
+            "requiem.feature.chat_shadow": "Chat without shadow",
+            "requiem.feature.chat_shadow.tip": "Draws chat text without a shadow.",
+            "requiem.feature.settings_bridge": "Import optionsof.txt",
+            "requiem.feature.settings_bridge.tip": "One-time optionsof.txt import. Button in OptiX tab.",
+            "requiem.feature.surface_depth": "Surface Depth",
+            "requiem.feature.surface_depth.tip": "Skips block geometry deeper than N layers from an open surface. Off = Unlimited. Blocks are not removed."
+          }
+          EOF
+          mkdir -p "src/main/resources/assets/requiemcore/lang"
+          cat << 'EOF' > "src/main/resources/assets/requiemcore/lang/ru_ru.json"
+          {
+            "requiem.title": "RequiemCore — оптимизатор 26.2",
+            "requiem.on": "ВКЛ",
+            "requiem.off": "ВЫКЛ",
+            "requiem.unit.none": "",
+            "requiem.unit.blocks": " бл.",
+            "requiem.unit.fps": " FPS",
+            "requiem.unit.pct": "%",
+            "requiem.unit.ms": " мс",
+            "requiem.unit.ticks": " тик.",
+            "requiem.unit.s": " с",
+            "requiem.unit.c": " °C",
+            "requiem.unit.lvl": " ур.",
+            "requiem.unit.dms": "×0.1 мс",
+            "requiem.value.time_of_day.1": "День",
+            "requiem.value.time_of_day.2": "Ночь",
+            "requiem.value.leaves_quality.0": "Fast (непрозрачная)",
+            "requiem.value.leaves_quality.1": "Fancy (с вырезами)",
+            "requiem.value.surface_depth.off": "Без лимита (Unlimited)",
+            "requiem.value.surface_depth.1": "1 слой",
+            "requiem.value.surface_depth.2": "2 слоя",
+            "requiem.value.surface_depth.3": "3 слоя",
+            "requiem.value.surface_depth.4": "4 слоя",
+            "requiem.value.surface_depth.5": "5 слоёв",
+            "requiem.value.surface_depth.8": "8 слоёв",
+            "requiem.value.surface_depth.16": "16 слоёв",
+            "requiem.risk.SAFE": "Безопасно",
+            "requiem.risk.MID": "Средний риск (MID)",
+            "requiem.risk.EXP": "Экспериментально (EXP)",
+            "requiem.status.ver": "Хук подтверждён по исходникам 26.2",
+            "requiem.status.unv": "Хук не сверен с 26.2 — при несовпадении самоотключится",
+            "requiem.status.na": "Недоступно в 26.2",
+            "requiem.err": "Самоотключилась",
+            "requiem.err.click": "Нажмите, чтобы включить снова",
+            "requiem.na": "Н/Д",
+            "requiem.act.master": "Глобальный тумблер",
+            "requiem.act.master.tip": "Выключает или включает весь мод целиком.",
+            "requiem.act.panic": "PANIC: выключить EXP+MID",
+            "requiem.act.panic.tip": "Мгновенно выключает все функции с риском EXP и MID. Безопасные остаются.",
+            "requiem.act.restore": "Восстановить",
+            "requiem.act.restore.tip": "Возвращает функции после PANIC / safemode и снимает самоотключения.",
+            "requiem.act.lowtemp": "Режим low_temp вручную",
+            "requiem.act.lowtemp.tip": "Принудительно уменьшает все LOD-дистанции мода.",
+            "requiem.act.import": "Импортировать optionsof.txt",
+            "requiem.act.import.tip": "Читает optionsof.txt из папки игры и переносит поддерживаемые настройки.",
+            "requiem.profile.quality": "Качество",
+            "requiem.profile.balance": "Баланс",
+            "requiem.profile.max": "Максимум FPS",
+            "requiem.profile.custom": "Свой",
+            "requiem.profile.quality.tip": "Только безопасные функции, мягкие дистанции.",
+            "requiem.profile.balance.tip": "Рекомендуемый набор: безопасные + средние.",
+            "requiem.profile.max.tip": "Включает всё доступное, дистанции агрессивные.",
+            "requiem.profile.custom.tip": "Включается автоматически при ручной правке.",
+            "requiem.info.profile": "Профиль: %s",
+            "requiem.info.safemode": "Safemode: %s",
+            "requiem.info.backend": "Графический бэкенд: %s",
+            "requiem.info.sodium": "Sodium: %s",
+            "requiem.info.heap": "Куча: %s%%",
+            "requiem.info.cap": "Текущий лимит FPS мода: %s",
+            "requiem.info.yes": "да",
+            "requiem.info.no": "нет",
+            "requiem.info.surface": "Surface Depth работает только через Sodium 0.9.x (ванильный хук не проверен).",
+            "requiem.cmd.on": "Requiem: мод включён, PANIC снят.",
+            "requiem.cmd.lowtemp.on": "Requiem: low_temp ВКЛ",
+            "requiem.cmd.lowtemp.off": "Requiem: low_temp ВЫКЛ",
+            "requiem.cmd.import": "Импорт optionsof.txt: %s",
+            "requiem.cmd.status.head": "Requiem | включён: %s | профиль: %s | PANIC: %s | safemode: %s",
+            "requiem.cmd.status.env": "Бэкенд: %s | Sodium: %s | измерено кадров: %s",
+            "requiem.cmd.status.err": "  ✖ %s: %s",
+            "requiem.cmd.status.na": "Недоступно в 26.2: %s функций (причины — в окне настроек).",
+            "requiem.cmd.status.ok": "Самоотключившихся функций нет.",
+            "requiem.cmd.stats.head": "Куча: %s%% | лимит FPS мода: %s | температура: %s | батарея: %s",
+            "requiem.cmd.stats.line": "  %s: %s мс/кадр",
+            "requiem.cmd.stats.surface": "SurfaceDepth: скрыто %s из %s проверенных блоков",
+            "modmenu.descriptionTranslation.requiemcore": "Единый клиентский оптимизатор: Surface Depth, RequiemOptix и RequiemBoost.",
+            "requiem.tab.emergency": "Аварийно",
+            "requiem.tab.profiles": "Профили",
+            "requiem.tab.power": "Питание",
+            "requiem.tab.gui": "GUI",
+            "requiem.tab.render": "Рендер",
+            "requiem.tab.entity": "Сущности",
+            "requiem.tab.blockentity": "Блок-сущности",
+            "requiem.tab.particles": "Частицы",
+            "requiem.tab.sound": "Звук",
+            "requiem.tab.memory": "Память",
+            "requiem.tab.optix": "OptiX",
+            "requiem.tab.surface": "SurfaceDepth",
+            "requiem.feature.frame_budget": "Бюджет кадра",
+            "requiem.feature.frame_budget.tip": "Максимум времени на кадр для хуков EXP/MID (×0.1 мс). Замер каждого 8-го кадра; 3 превышения подряд — функция отключается сама.",
+            "requiem.feature.frame_pacer_sleep": "Точный сон кадра (parkNanos)",
+            "requiem.feature.frame_pacer_sleep.tip": "Недоступно: в 26.x это уже делает ваниль.",
+            "requiem.feature.frame_pacer_sleep.na": "В 26.x net.minecraft.client.FramerateLimiter сам использует LockSupport.parkNanos + Thread.onSpinWait с компенсацией перерасхода — дубль конфликтовал бы с ним.",
+            "requiem.feature.refresh_rate_cap": "Лимит FPS от частоты экрана",
+            "requiem.feature.refresh_rate_cap.tip": "Ограничивает FPS до N% от частоты обновления монитора (GLFW).",
+            "requiem.feature.screen_fps_cap": "Лимит FPS в инвентарях",
+            "requiem.feature.screen_fps_cap.tip": "Ограничение FPS в инвентарях и сундуках (чат исключён).",
+            "requiem.feature.pause_fps_cap": "Лимит FPS на паузе",
+            "requiem.feature.pause_fps_cap.tip": "Ограничение FPS на паузе в одиночной игре.",
+            "requiem.feature.menu_fps_cap": "Лимит FPS в меню",
+            "requiem.feature.menu_fps_cap.tip": "Ограничение FPS в главном меню без мира.",
+            "requiem.feature.idle_fps_cap": "Снижение FPS при простое",
+            "requiem.feature.idle_fps_cap.tip": "Через 30 с без ввода FPS падает до лимита, при любом вводе возвращается мгновенно.",
+            "requiem.feature.thermal_governor": "Термо-регулятор",
+            "requiem.feature.thermal_governor.tip": "Читает температуру батареи из Android sysfs раз в 30 с и ступенчато снижает лимит FPS (порог — N °C). При блокировке SELinux отключается сам.",
+            "requiem.feature.battery_saver_cap": "Экономия батареи",
+            "requiem.feature.battery_saver_cap.tip": "До 30 FPS, если заряд ≤ N% и устройство не заряжается.",
+            "requiem.feature.low_temp_mode": "Режим low_temp",
+            "requiem.feature.low_temp_mode.tip": "Масштабирует все LOD-дистанции мода до N% при перегреве, нехватке кучи или по команде.",
+            "requiem.feature.gui_status_batch": "Батчинг сердец/еды/брони/пузырей",
+            "requiem.feature.gui_status_batch.tip": "Недоступно: в 26.x это делает ваниль.",
+            "requiem.feature.gui_status_batch.na": "GuiGraphicsExtractor в 26.x только собирает элементы в GuiRenderState, а ванильный конвейер сам группирует спрайты по атласу. Дополнительный батчинг не даёт профита.",
+            "requiem.feature.gui_mount_health_batch": "Батчинг сердец транспорта",
+            "requiem.feature.gui_mount_health_batch.tip": "Недоступно: в 26.x это делает ваниль.",
+            "requiem.feature.gui_mount_health_batch.na": "То же: GuiRenderState группирует спрайты автоматически.",
+            "requiem.feature.gui_bossbar_batch": "Батчинг полос боссов",
+            "requiem.feature.gui_bossbar_batch.tip": "Недоступно: в 26.x это делает ваниль.",
+            "requiem.feature.gui_bossbar_batch.na": "То же: GuiRenderState группирует спрайты автоматически.",
+            "requiem.feature.tooltip_cache": "Кэш подсказок предметов",
+            "requiem.feature.tooltip_cache.tip": "Кэширует список строк подсказки на N мс. Моды получают копию списка.",
+            "requiem.feature.debug_hud_cache": "Кэш строк F3",
+            "requiem.feature.debug_hud_cache.tip": "Недоступно: отладочный экран 26.x устроен иначе.",
+            "requiem.feature.debug_hud_cache.na": "Отладочный оверлей 26.x построен на отдельных DebugScreenEntry с собственной логикой обновления; единого списка строк для кэширования больше нет.",
+            "requiem.feature.lightmap_tick_divider": "Lightmap раз в N тиков",
+            "requiem.feature.lightmap_tick_divider.tip": "Обновление lightmap (мерцание) раз в N тиков.",
+            "requiem.feature.animation_tick_divider": "Анимации текстур раз в N тиков",
+            "requiem.feature.animation_tick_divider.tip": "Обновление анимированных текстур атласов раз в N тиков.",
+            "requiem.feature.particles_empty_skip": "Пропуск пустого прохода частиц",
+            "requiem.feature.particles_empty_skip.tip": "Недоступно: частицы в 26.x собираются иначе.",
+            "requiem.feature.particles_empty_skip.na": "В 26.x частицы собираются в ParticleGroup.extract…/submit и пустые группы ванилью не рисуются; стабильного хука «счётчик частиц» без догадок по сигнатурам нет.",
+            "requiem.feature.end_portal_layers": "Слои портала Края",
+            "requiem.feature.end_portal_layers.tip": "Недоступно: слои считает шейдер, а не CPU.",
+            "requiem.feature.end_portal_layers.na": "В 26.x портал Края — один проход RenderPipeline; число слоёв зашито в GLSL/SPIR-V и недоступно с CPU.",
+            "requiem.feature.lazy_search_index": "Ленивые поисковые индексы",
+            "requiem.feature.lazy_search_index.tip": "Недоступно: ваниль строит их в фоне.",
+            "requiem.feature.lazy_search_index.na": "SessionSearchTrees в 26.x уже строит деревья поиска асинхронно (CompletableFuture); ленивая сборка только добавила бы лаг при первом поиске.",
+            "requiem.feature.entity_lod_master": "Entity LOD (общий)",
+            "requiem.feature.entity_lod_master.tip": "Главный выключатель всех LOD сущностей. Бюджет кадра отключает его целиком при превышении.",
+            "requiem.feature.entity_label_lod": "LOD подписей мобов",
+            "requiem.feature.entity_label_lod.tip": "Скрывает подписи мобов дальше N блоков (игроки и стойки не трогаются).",
+            "requiem.feature.armor_layer_lod": "LOD брони",
+            "requiem.feature.armor_layer_lod.tip": "Не рисует слой брони дальше N блоков.",
+            "requiem.feature.elytra_layer_lod": "LOD элитр",
+            "requiem.feature.elytra_layer_lod.tip": "Не рисует слой элитр дальше N блоков.",
+            "requiem.feature.cape_layer_lod": "LOD плащей",
+            "requiem.feature.cape_layer_lod.tip": "Не рисует плащи дальше N блоков.",
+            "requiem.feature.held_item_lod": "LOD предметов в руках",
+            "requiem.feature.held_item_lod.tip": "Не рисует предметы в руках дальше N блоков.",
+            "requiem.feature.head_layer_lod": "LOD голов/блоков на голове",
+            "requiem.feature.head_layer_lod.tip": "Не рисует головы, тыквы и блоки на голове дальше N блоков.",
+            "requiem.feature.stuck_objects_lod": "LOD стрел и жал в теле",
+            "requiem.feature.stuck_objects_lod.tip": "Не рисует стрелы и жала в теле дальше N блоков.",
+            "requiem.feature.fire_overlay_lod": "LOD огня на сущностях",
+            "requiem.feature.fire_overlay_lod.tip": "Не рисует огонь на сущностях дальше N блоков.",
+            "requiem.feature.shoulder_parrot_lod": "LOD попугая на плече",
+            "requiem.feature.shoulder_parrot_lod.tip": "Не рисует попугая на плече дальше N блоков.",
+            "requiem.feature.slime_overlay_lod": "LOD оболочки слизня",
+            "requiem.feature.slime_overlay_lod.tip": "Не рисует внешнюю оболочку слизня дальше N блоков.",
+            "requiem.feature.eyes_layer_lod": "LOD светящихся глаз",
+            "requiem.feature.eyes_layer_lod.tip": "Не рисует светящиеся глаза пауков, эндерменов и фантомов дальше N блоков.",
+            "requiem.feature.player_outer_layer_lod": "LOD внешнего слоя скина",
+            "requiem.feature.player_outer_layer_lod.tip": "Скрывает внешний слой скина других игроков дальше N блоков.",
+            "requiem.feature.fishing_line_lod": "LOD поплавков и лесок",
+            "requiem.feature.fishing_line_lod.tip": "Не рисует поплавки и лески других игроков дальше N блоков.",
+            "requiem.feature.leash_lod": "LOD поводков",
+            "requiem.feature.leash_lod.tip": "Не рисует поводки дальше N блоков.",
+            "requiem.feature.block_decor_lod": "LOD блочного декора",
+            "requiem.feature.block_decor_lod.tip": "Блок эндермена, грибы муушрума, тыква снеговика, цветок голема — не рисуются дальше N блоков.",
+            "requiem.feature.be_behind_camera_cull": "Куллинг за спиной камеры",
+            "requiem.feature.be_behind_camera_cull.tip": "Не рисует блок-сущности позади камеры дальше N блоков (маяки, врата Края, структурные блоки исключены).",
+            "requiem.feature.enchant_book_lod": "LOD книги зачарования",
+            "requiem.feature.enchant_book_lod.tip": "Не рисует книгу стола зачарования дальше N блоков.",
+            "requiem.feature.lectern_book_lod": "LOD книги на кафедре",
+            "requiem.feature.lectern_book_lod.tip": "Не рисует книгу на кафедре дальше N блоков.",
+            "requiem.feature.campfire_items_lod": "LOD еды на костре",
+            "requiem.feature.campfire_items_lod.tip": "Не рисует еду на костре дальше N блоков.",
+            "requiem.feature.item_frame_map_lod": "LOD карт в рамках",
+            "requiem.feature.item_frame_map_lod.tip": "Не рисует карту в рамке дальше N блоков (сама рамка остаётся).",
+            "requiem.feature.particle_offscreen_cull": "Куллинг частиц вне конуса",
+            "requiem.feature.particle_offscreen_cull.tip": "Недоступно: нет стабильного хука в 26.x.",
+            "requiem.feature.particle_offscreen_cull.na": "Геометрия частиц в 26.x собирается пакетно в ParticleGroup (extract/submit), а не по одной частице; безопасного per-particle хука без непроверенных сигнатур нет.",
+            "requiem.feature.particle_collision_lod": "Столкновения частиц по дистанции",
+            "requiem.feature.particle_collision_lod.tip": "Отключает столкновения частиц с блоками дальше N блоков.",
+            "requiem.feature.display_tick_divider": "Эффекты блоков раз в N тиков",
+            "requiem.feature.display_tick_divider.tip": "Случайные клиентские эффекты блоков (факелы, лава…) раз в N тиков.",
+            "requiem.feature.rain_splash_divider": "Брызги дождя раз в N тиков",
+            "requiem.feature.rain_splash_divider.tip": "Брызги и звук дождя раз в N тиков.",
+            "requiem.feature.campfire_smoke_lifetime": "Время жизни дыма костра",
+            "requiem.feature.campfire_smoke_lifetime.tip": "Сокращает время жизни уютного дыма костра до N% (сигнальный не трогается).",
+            "requiem.feature.client_cramming_skip": "Пропуск клиентской давки мобов",
+            "requiem.feature.client_cramming_skip.tip": "Пропускает клиентский расчёт давки мобов дальше N блоков от игрока.",
+            "requiem.feature.sound_listener_throttle": "Троттлинг слушателя звука",
+            "requiem.feature.sound_listener_throttle.tip": "Обновляет позицию слушателя не чаще, чем раз в N мс.",
+            "requiem.feature.inaudible_sound_cull": "Отсечение неслышимых звуков",
+            "requiem.feature.inaudible_sound_cull.tip": "Не создаёт источник OpenAL, если звук дальше N% дистанции затухания.",
+            "requiem.feature.gc_on_load": "GC на экране загрузки",
+            "requiem.feature.gc_on_load.tip": "Один вызов GC на экране загрузки/выхода, если куча заполнена выше N% (не чаще раза в 90 с).",
+            "requiem.feature.heap_pressure_guard": "Защита от нехватки кучи",
+            "requiem.feature.heap_pressure_guard.tip": "3 замера подряд выше N% → очистка кэшей мода и включение low_temp.",
+            "requiem.feature.skin_texture_cleanup": "Очистка скинов после выхода",
+            "requiem.feature.skin_texture_cleanup.tip": "Очищает кэши скинов других игроков после выхода с сервера.",
+            "requiem.feature.log_dedup": "Подавление повторов лога",
+            "requiem.feature.log_dedup.tip": "Подавляет одинаковые строки лога (без исключений) в окне N секунд.",
+            "requiem.feature.time_of_day": "Только день / только ночь",
+            "requiem.feature.time_of_day.tip": "Клиент всегда видит день или ночь (сервер и спавн не затрагиваются).",
+            "requiem.feature.leaves_quality": "Качество листвы",
+            "requiem.feature.leaves_quality.tip": "Fast (непрозрачная) или Fancy (с вырезами) независимо от общей графики, с перезагрузкой чанков.",
+            "requiem.feature.mipmap_type": "Mipmap (0..3)",
+            "requiem.feature.mipmap_type.tip": "Уровень mipmap атласа блоков через ванильную настройку (прямой GL в 26.x запрещён).",
+            "requiem.feature.anisotropic": "Анизотропная фильтрация",
+            "requiem.feature.anisotropic.tip": "Анизотропия через ванильную опцию, если она есть в этой сборке; иначе функция сообщает причину и отключается.",
+            "requiem.feature.autosave_ticks": "Автосохранение",
+            "requiem.feature.autosave_ticks.tip": "Интервал автосохранения встроенного сервера (тиков).",
+            "requiem.feature.dynamic_lights": "Динамический свет",
+            "requiem.feature.dynamic_lights.tip": "Свет только на моделях сущностей (факел, предмет в руке/на земле, рука от 1-го лица); ландшафт не освещается. Значение — макс. уровень.",
+            "requiem.feature.chat_shadow": "Чат без тени",
+            "requiem.feature.chat_shadow.tip": "Рисует текст чата без тени.",
+            "requiem.feature.settings_bridge": "Импорт optionsof.txt",
+            "requiem.feature.settings_bridge.tip": "Разовый импорт optionsof.txt (ofTime, ofAfLevel, ofMipmapType, ofAutoSaveTicks, ofDynamicLights…). Кнопка в OptiX.",
+            "requiem.feature.surface_depth": "Surface Depth",
+            "requiem.feature.surface_depth.tip": "Не строит геометрию блоков глубже N слоёв от открытой поверхности. Выкл = Unlimited. Блоки не удаляются."
+          }
+          EOF
+          mkdir -p "src/main/resources"
+          cat << 'EOF' > "src/main/resources/fabric.mod.json"
+          {
+            "schemaVersion": 1,
+            "id": "requiemcore",
+            "version": "${version}",
+            "name": "RequiemCore",
+            "description": "All-in-one client optimizer: Surface Depth, RequiemOptix, RequiemBoost.",
+            "authors": ["Requiem"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["dev.requiem.core.RequiemCore"],
+              "modmenu": ["dev.requiem.core.ui.ModMenuIntegration"]
+            },
+            "mixins": [
+              { "config": "requiemcore.mixins.json", "environment": "client" }
+            ],
+            "depends": {
+              "fabricloader": ">=0.20.1",
+              "minecraft": "~26.2",
+              "java": ">=25",
+              "fabric-api": "*"
+            },
+            "suggests": {
+              "sodium": "*",
+              "modmenu": "*"
+            }
+          }
+          EOF
+          mkdir -p "src/main/resources"
+          cat << 'EOF' > "src/main/resources/requiemcore.mixins.json"
+          {
+            "required": false,
+            "minVersion": "0.8",
+            "package": "dev.requiem.core.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "plugin": "dev.requiem.core.RequiemMixinPlugin",
+            "injectors": {
+              "defaultRequire": 0
+            },
+            "client": [
+              "FramerateLimiterInstMixin",
+              "FramerateLimiterStaticMixin",
+              "MinecraftFramerateMixin",
+              "SodiumBlockRendererMixin",
+              "LevelBlockUpdateMixin",
+              "AnimateTickMixin",
+              "RainMixin",
+              "LightmapMixin",
+              "AtlasAnimMixin",
+              "TooltipMixin",
+              "EntityLightMixin",
+              "DispatcherLightMixin",
+              "EntityShouldRenderMixin",
+              "BlockEntityDispatchMixin",
+              "ParticleMoveMixin",
+              "CampfireSmokeMixin",
+              "CrammingMixin",
+              "SoundUpdateMixin",
+              "SoundPlayMixin",
+              "ChatScopeMixin",
+              "ChatShadowMixin",
+              "TimeMixin",
+              "LivingEntityGateMixin",
+              "ItemFrameGateMixin"
+            ]
+          }
+          EOF
+
+      - name: Set up JDK 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle 9.5.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.1
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - name: List artifacts
+        run: ls -la build/libs
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: RequiemCore-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+          if-no-files-found: error
